@@ -758,6 +758,75 @@ def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | N
     }
 
 
+def fetch_multi_user_data(api_url: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    if not api_url:
+        return None
+    data = http_get_json(api_url, timeout=20)
+    if not data or not data.get("ok"):
+        return None
+    users = [u for u in (data.get("users") or []) if isinstance(u, dict) and u.get("userId")]
+    holdings = [
+        h for h in (data.get("holdings") or [])
+        if isinstance(h, dict) and h.get("userId") and h.get("symbol") and _safe_float(h.get("cost"))
+    ]
+    return users, holdings
+
+
+def build_user_message(
+    nickname: str,
+    user_holdings: list[dict[str, Any]],
+    bundles: dict[str, dict[str, Any]],
+    analyzed: dict[str, dict[str, Any]],
+    top3_section: str,
+    show_setup_hint: bool = False,
+) -> tuple[str, int, int, int]:
+    strat_tag = {"left": "左側", "rebound": "反彈", "right": "右側"}
+    red_lines, yel_lines, grn_lines = [], [], []
+    for h in user_holdings:
+        sym = str(h["symbol"]).upper()
+        b = bundles.get(sym)
+        if not b:
+            continue
+        ev = evaluate_holding(h, b, analyzed.get(sym))
+        qty_txt = f"/{h.get('qty', 1)}張" if h.get("qty") else ""
+        line = (
+            f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左側')}] "
+            f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt})\n  → {ev['label']}：{ev['note']}"
+        )
+        if ev["level"] == "RED":
+            red_lines.append(line)
+        elif ev["level"] == "YELLOW":
+            yel_lines.append(line)
+        else:
+            grn_lines.append(line)
+
+    title = f"🍱 AhWinGo 午間戰報｜{nickname} ({tw_now_label()})" if nickname else f"🍱 AhWinGo 午間戰報 ({tw_now_label()})"
+    parts = [title, "━━━━━━━━━━━━"]
+    if user_holdings:
+        parts.append(f"【🎒 持股行動燈號｜🔴{len(red_lines)} 🟡{len(yel_lines)} 🟢{len(grn_lines)}】")
+        if red_lines:
+            parts.append("🔴 建議今日賣出／停損：\n" + "\n".join(red_lines))
+        if yel_lines:
+            parts.append("🟡 建議分批停利：\n" + "\n".join(yel_lines))
+        if grn_lines:
+            parts.append("🟢 安心續抱（禁止恐慌）：\n" + "\n".join(grn_lines))
+    elif show_setup_hint:
+        parts.append("【🎒 持股行動燈號】\n尚未登記持股（在 LINE 直接傳「買 6532 68.5 1 左側」即可開始追蹤，打「說明」看完整指令）")
+    else:
+        parts.append("【🎒 持股行動燈號】\n目前無追蹤持股（傳「買 代號 成本 張數 左側」立即登記）")
+
+    if top3_section:
+        parts.append("━━━━━━━━━━━━")
+        parts.append(top3_section)
+
+    parts.append("━━━━━━━━━━━━")
+    parts.append(f"💡 隨時回「持股」免費即時查｜📊 {DASHBOARD_URL}")
+    msg = "\n\n".join(parts)
+    if len(msg) > 4500:
+        msg = msg[:4450] + "\n...(內容過長已截斷)"
+    return msg, len(red_lines), len(yel_lines), len(grn_lines)
+
+
 def send_line_push(token: str, user_id: str, text: str) -> None:
     body = json.dumps({
         "to": user_id,
@@ -773,12 +842,13 @@ def send_line_push(token: str, user_id: str, text: str) -> None:
         },
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
-        print(f"LINE push HTTP {resp.status}")
+        print(f"LINE push to {user_id[:6]}... HTTP {resp.status}")
 
 
 def main() -> int:
     dry_run = "--dry-run" in sys.argv
     use_sample = "--sample-holdings" in sys.argv
+    use_sample_multi = "--sample-multi" in sys.argv
     force_send = os.environ.get("FORCE_SEND", "0") == "1"
 
     is_open, latest_date = check_taiwan_market_open()
@@ -787,23 +857,59 @@ def main() -> int:
         print("Taiwan stock market appears closed today; skipping LINE alert.")
         return 0
 
-    # Holdings input
+    # Load users & holdings: priority order = --sample-multi > --sample-holdings > HOLDINGS_API_URL > HOLDINGS_JSON
+    users: list[dict[str, Any]] = []
     holdings: list[dict[str, Any]] = []
-    if use_sample:
+    multi_mode = False
+    default_uid = os.environ.get("LINE_USER_ID", "").strip()
+
+    if use_sample_multi:
+        multi_mode = True
+        users = [
+            {"userId": "U_DEMO_A", "nickname": "阿信", "active": True, "notifyMode": "daily"},
+            {"userId": "U_DEMO_B", "nickname": "老婆", "active": True, "notifyMode": "daily"},
+            {"userId": "U_DEMO_C", "nickname": "親友B", "active": True, "notifyMode": "alert_only"},
+        ]
         holdings = [
-            {"symbol": "3131", "strategy": "left", "cost": 1200.0, "qty": 1, "buyDate": "2026-11-15", "trimmed": False},
-            {"symbol": "3189", "strategy": "right", "cost": 110.0, "qty": 2, "buyDate": "2026-12-01", "trimmed": False},
-            {"symbol": "2330", "strategy": "rebound", "cost": 1000.0, "qty": 1, "buyDate": "2026-12-10", "trimmed": False},
+            {"userId": "U_DEMO_A", "symbol": "3189", "strategy": "right", "cost": 110.0, "qty": 2, "buyDate": "2026-12-01", "trimmed": False},
+            {"userId": "U_DEMO_B", "symbol": "2330", "strategy": "rebound", "cost": 1000.0, "qty": 1, "buyDate": "2026-12-10", "trimmed": False},
+            {"userId": "U_DEMO_C", "symbol": "3131", "strategy": "left", "cost": 1200.0, "qty": 1, "buyDate": "2026-11-15", "trimmed": False},
+        ]
+    elif use_sample:
+        uid = default_uid or "U_SAMPLE"
+        users = [{"userId": uid, "nickname": "", "active": True, "notifyMode": "daily"}]
+        holdings = [
+            {"userId": uid, "symbol": "3131", "strategy": "left", "cost": 1200.0, "qty": 1, "buyDate": "2026-11-15", "trimmed": False},
+            {"userId": uid, "symbol": "3189", "strategy": "right", "cost": 110.0, "qty": 2, "buyDate": "2026-12-01", "trimmed": False},
+            {"userId": uid, "symbol": "2330", "strategy": "rebound", "cost": 1000.0, "qty": 1, "buyDate": "2026-12-10", "trimmed": False},
         ]
     else:
-        raw_h = os.environ.get("HOLDINGS_JSON", "").strip()
-        if raw_h:
-            try:
-                parsed = json.loads(raw_h)
-                if isinstance(parsed, list):
-                    holdings = [x for x in parsed if isinstance(x, dict) and x.get("symbol") and _safe_float(x.get("cost"))]
-            except Exception as exc:
-                print(f"Warning: invalid HOLDINGS_JSON ({exc})")
+        api_url = os.environ.get("HOLDINGS_API_URL", "").strip()
+        api_data = fetch_multi_user_data(api_url) if api_url else None
+        if api_data is not None:
+            multi_mode = True
+            raw_users, holdings = api_data
+            users = [u for u in raw_users if u.get("active", True)]
+            print(f"Loaded multi-user Sheets data: {len(users)} active user(s), {len(holdings)} holding(s).")
+            if not users and default_uid:
+                users = [{"userId": default_uid, "nickname": "", "active": True, "notifyMode": "daily"}]
+        else:
+            if api_url:
+                print("Warning: HOLDINGS_API_URL unreachable or invalid; falling back to HOLDINGS_JSON.")
+            uid = default_uid or "U_DEFAULT"
+            users = [{"userId": uid, "nickname": "", "active": True, "notifyMode": "daily"}]
+            raw_h = os.environ.get("HOLDINGS_JSON", "").strip()
+            if raw_h:
+                try:
+                    parsed = json.loads(raw_h)
+                    if isinstance(parsed, list):
+                        for x in parsed:
+                            if isinstance(x, dict) and x.get("symbol") and _safe_float(x.get("cost")):
+                                row = dict(x)
+                                row["userId"] = uid
+                                holdings.append(row)
+                except Exception as exc:
+                    print(f"Warning: invalid HOLDINGS_JSON ({exc})")
 
     # Watchlist decrypt (strictly in memory)
     name_map: dict[str, str] = {}
@@ -816,6 +922,7 @@ def main() -> int:
         except Exception as exc:
             print(f"Warning: failed to decrypt watchlist ({exc})")
 
+    # Fetch market bundles ONCE for all users + watchlist
     target_syms = sorted(set(list(name_map.keys()) + [str(h["symbol"]).upper() for h in holdings]))
     bundles: dict[str, dict[str, Any]] = {}
     if target_syms:
@@ -839,7 +946,7 @@ def main() -> int:
         if chgs and (sum(chgs) / len(chgs)) >= 3.0:
             jet_syms.update(syms)
 
-    # Analyze all
+    # Analyze all ONCE
     analyzed: dict[str, dict[str, Any]] = {}
     left_clean, rebound_all, right_all = [], [], []
     for sym, b in bundles.items():
@@ -860,39 +967,8 @@ def main() -> int:
             if a["isRight"] or a["matchesJet"]:
                 right_all.append(a)
 
-    # Evaluate holdings
-    strat_tag = {"left": "左側", "rebound": "反彈", "right": "右側"}
-    red_lines, yel_lines, grn_lines = [], [], []
-    for h in holdings:
-        sym = str(h["symbol"]).upper()
-        b = bundles.get(sym)
-        if not b:
-            continue
-        ev = evaluate_holding(h, b, analyzed.get(sym))
-        line = (
-            f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左側')}] "
-            f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%)\n  → {ev['label']}：{ev['note']}"
-        )
-        if ev["level"] == "RED":
-            red_lines.append(line)
-        elif ev["level"] == "YELLOW":
-            yel_lines.append(line)
-        else:
-            grn_lines.append(line)
-
-    # Build message
-    parts = [f"🍱 AhWinGo 午間戰報 ({tw_now_label()})", "━━━━━━━━━━━━"]
-    if holdings:
-        parts.append(f"【🎒 持股行動燈號｜🔴{len(red_lines)} 🟡{len(yel_lines)} 🟢{len(grn_lines)}】")
-        if red_lines:
-            parts.append("🔴 建議今日賣出／停損：\n" + "\n".join(red_lines))
-        if yel_lines:
-            parts.append("🟡 建議分批停利：\n" + "\n".join(yel_lines))
-        if grn_lines:
-            parts.append("🟢 安心續抱（禁止恐慌）：\n" + "\n".join(grn_lines))
-    else:
-        parts.append("【🎒 持股行動燈號】\n尚未設定 HOLDINGS_JSON（可於網頁「我的持股」一鍵複製 JSON 填入 GitHub Secret）")
-
+    # Shared Top 3 section
+    top3_section = ""
     if name_map:
         def fmt_top(arr: list[dict[str, Any]], key: str) -> str:
             top = sorted(arr, key=lambda x: -x[key]["score"])[:3]
@@ -906,32 +982,59 @@ def main() -> int:
                 lines.append(f"  {medals[i]} {s['symbol']} {s['name']} {ev['tier']}{ev['score']}分 ({rs})")
             return "\n".join(lines)
 
-        parts.append("━━━━━━━━━━━━")
-        parts.append("【🎯 今日三大策略 Top 3】")
-        parts.append("💎 左側零硬傷：\n" + fmt_top(left_clean, "leftEval"))
-        parts.append("⚡ 搶反彈：\n" + fmt_top(rebound_all, "reboundEval"))
-        parts.append("🚀 右側大波段：\n" + fmt_top(right_all, "rightEval"))
+        top3_section = "\n\n".join([
+            "【🎯 今日三大策略 Top 3】",
+            "💎 左側零硬傷：\n" + fmt_top(left_clean, "leftEval"),
+            "⚡ 搶反彈：\n" + fmt_top(rebound_all, "reboundEval"),
+            "🚀 右側大波段：\n" + fmt_top(right_all, "rightEval"),
+        ])
 
-    parts.append("━━━━━━━━━━━━")
-    parts.append(f"📊 開啟儀表板：{DASHBOARD_URL}")
-    msg = "\n\n".join(parts)
-    if len(msg) > 4500:
-        msg = msg[:4450] + "\n...(內容過長已截斷)"
-
-    if dry_run:
-        print("\n=== DRY RUN LINE MESSAGE ===")
-        print(msg)
-        print(f"=== LENGTH: {len(msg)} chars ===")
-        return 0
+    # Group holdings by userId
+    holdings_by_uid: dict[str, list[dict[str, Any]]] = {}
+    for h in holdings:
+        uid = str(h.get("userId", ""))
+        holdings_by_uid.setdefault(uid, []).append(h)
 
     token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
-    user_id = os.environ.get("LINE_USER_ID", "").strip()
-    if not token or not user_id:
-        print("Error: LINE_CHANNEL_ACCESS_TOKEN or LINE_USER_ID secret is missing.", file=sys.stderr)
+    if not dry_run and not token:
+        print("Error: LINE_CHANNEL_ACCESS_TOKEN secret is missing.", file=sys.stderr)
         return 1
 
-    send_line_push(token, user_id, msg)
-    return 0
+    sent_cnt = 0
+    skipped_cnt = 0
+    failed_cnt = 0
+    for u in users:
+        uid = str(u.get("userId", "")).strip()
+        if not uid:
+            continue
+        nick = str(u.get("nickname", "") or "").strip()
+        mode = str(u.get("notifyMode", "daily") or "daily").strip()
+        u_holdings = holdings_by_uid.get(uid, [])
+        msg, red_n, yel_n, _grn_n = build_user_message(
+            nick, u_holdings, bundles, analyzed, top3_section, show_setup_hint=multi_mode
+        )
+        if mode == "alert_only" and red_n == 0 and yel_n == 0 and not force_send:
+            print(f"Skipping {nick or uid[:6]} (alert_only mode, no RED/YELLOW triggers).")
+            skipped_cnt += 1
+            continue
+
+        if dry_run:
+            print(f"\n=== DRY RUN LINE MESSAGE [{nick or uid}] (mode={mode}, len={len(msg)}) ===")
+            print(msg)
+            sent_cnt += 1
+        else:
+            if uid in ("U_DEFAULT", "U_SAMPLE"):
+                print("Error: LINE_USER_ID secret is missing.", file=sys.stderr)
+                return 1
+            try:
+                send_line_push(token, uid, msg)
+                sent_cnt += 1
+            except Exception as exc:
+                print(f"Error pushing to {nick or uid[:6]}: {exc}", file=sys.stderr)
+                failed_cnt += 1
+
+    print(f"Done. sent={sent_cnt}, skipped={skipped_cnt}, failed={failed_cnt}")
+    return 0 if (failed_cnt == 0 or sent_cnt > 0) else 1
 
 
 if __name__ == "__main__":
