@@ -1,0 +1,938 @@
+"""AhWinGo PRO — Weekday Lunchtime (12:05 Asia/Taipei) LINE Messaging API Alert.
+
+100% Python standard library. Zero hardcoded secrets, passwords, or stock lists.
+All credentials and watchlist password are read from environment variables / GitHub Secrets.
+"""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+TW_TZ = dt.timezone(dt.timedelta(hours=8))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ENCRYPTED_HTML_PATH = REPO_ROOT / "ahwingo-pro.html"
+LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
+DASHBOARD_URL = "https://ahwingo-star.github.io/AhWinInvestApp-release/ahwingo-pro.html"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AhWinGoLunchAlert/1.0"
+
+
+def tw_today_str() -> str:
+    return dt.datetime.now(TW_TZ).strftime("%Y-%m-%d")
+
+
+def tw_now_label() -> str:
+    return dt.datetime.now(TW_TZ).strftime("%Y/%m/%d %H:%M")
+
+
+def http_get_json(url: str, timeout: int = 12) -> dict[str, Any] | None:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def check_taiwan_market_open() -> tuple[bool, str]:
+    now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    from_ts = now_ts - 86400 * 14
+    url = (
+        f"https://ws.api.cnyes.com/ws/api/v1/charting/history"
+        f"?resolution=D&symbol=TWS:2330:STOCK&from={now_ts}&to={from_ts}&quote=1"
+    )
+    res = http_get_json(url)
+    if not res or res.get("statusCode") != 200 or not res.get("data", {}).get("t"):
+        return False, "unknown"
+    latest_ts = max(res["data"]["t"])
+    latest_date = dt.datetime.fromtimestamp(latest_ts, TW_TZ).strftime("%Y-%m-%d")
+    return latest_date == tw_today_str(), latest_date
+
+
+def decrypt_watchlist_in_memory(password: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    if not ENCRYPTED_HTML_PATH.exists():
+        return {}, []
+    html = ENCRYPTED_HTML_PATH.read_text(encoding="utf-8")
+    salt_m = re.search(r'const SALT = "([^"]+)"', html)
+    ct_m = re.search(r'const CIPHERTEXT_B64 = "([^"]+)"', html)
+    if not salt_m or not ct_m:
+        raise ValueError("Encrypted payload markers not found in HTML")
+
+    salt = salt_m.group(1)
+    ct = base64.b64decode(ct_m.group(1))
+    key = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).digest()
+    for _ in range(10000):
+        key = hashlib.sha256(key).digest()
+
+    ks = bytearray()
+    counter = 0
+    while len(ks) < len(ct):
+        ks.extend(hashlib.sha256(key + counter.to_bytes(4, "big")).digest())
+        counter += 1
+
+    pt = bytes(b ^ ks[i] for i, b in enumerate(ct))
+    payload = json.loads(pt.decode("utf-8"))
+    js = payload.get("js", "")
+
+    nm_m = re.search(r"const STOCK_NAME_MAP = (\{.*?\});", js, re.S)
+    gr_m = re.search(r"const PRESET_GROUPS_12 = (\[.*?\]);", js, re.S)
+    name_map = json.loads(nm_m.group(1)) if nm_m else {}
+    groups = json.loads(gr_m.group(1)) if gr_m else []
+    return name_map, groups
+
+
+def compute_kd(highs: list[float], lows: list[float], closes: list[float]) -> dict[str, Any]:
+    n = len(closes)
+    k_arr = [50.0] * n
+    d_arr = [50.0] * n
+    prev_k = 50.0
+    prev_d = 50.0
+    for i in range(n):
+        start = max(0, i - 8)
+        h9 = max((highs[j] if highs[j] > 0 else closes[j]) for j in range(start, i + 1))
+        l9 = min((lows[j] if lows[j] > 0 else closes[j]) for j in range(start, i + 1))
+        rsv = ((closes[i] - l9) / (h9 - l9)) * 100.0 if h9 > l9 else 50.0
+        k = (2.0 / 3.0) * prev_k + (1.0 / 3.0) * rsv
+        d = (2.0 / 3.0) * prev_d + (1.0 / 3.0) * k
+        k_arr[i] = k
+        d_arr[i] = d
+        prev_k, prev_d = k, d
+
+    k_today = k_arr[-1] if n >= 1 else 50.0
+    d_today = d_arr[-1] if n >= 1 else 50.0
+    k_yest = k_arr[-2] if n >= 2 else k_today
+    d_yest = d_arr[-2] if n >= 2 else d_today
+    k3 = k_arr[-3] if n >= 3 else k_yest
+
+    matches_gold = (k_yest <= d_yest) and (k_today > d_today)
+    return {
+        "kArr": k_arr,
+        "dArr": d_arr,
+        "kToday": k_today,
+        "dToday": d_today,
+        "matchesKdGold": matches_gold,
+        "matchesKdGoldLow": matches_gold and k_today < 35.0,
+        "matchesKdOversold": k_today < 20.0,
+        "matchesKdLowZone": k_today < 30.0,
+        "matchesKdPassivate": n >= 3 and k_today >= 80 and k_yest >= 80 and k3 >= 80,
+    }
+
+
+def _safe_float(val: Any) -> float | None:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+
+def fetch_stock_bundle(symbol: str, fallback_name: str = "") -> dict[str, Any] | None:
+    now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    from_ts = now_ts - 86400 * 1120
+    px_url = f"https://ws.api.cnyes.com/ws/api/v1/charting/history?resolution=D&symbol=TWS:{symbol}:STOCK&from={now_ts}&to={from_ts}&quote=1"
+    rev_url = f"https://marketinfo.api.cnyes.com/mi/api/v1/TWS:{symbol}:STOCK/revenue"
+    inv_url = f"https://marketinfo.api.cnyes.com/mi/api/v1/TWS:{symbol}:STOCK/investors"
+    inc_url = f"https://marketinfo.api.cnyes.com/mi/api/v1/TWS:{symbol}:STOCK/income"
+    eps_url = f"https://marketinfo.api.cnyes.com/mi/api/v1/TWS:{symbol}:STOCK/eps"
+
+    px_res = http_get_json(px_url)
+    if not px_res or px_res.get("statusCode") != 200:
+        return None
+    raw_px = px_res.get("data") or {}
+    t_arr = raw_px.get("t") or []
+    if not t_arr:
+        return None
+
+    rev_res = http_get_json(rev_url)
+    inv_res = http_get_json(inv_url)
+    inc_res = http_get_json(inc_url)
+    eps_res = http_get_json(eps_url)
+
+    q = raw_px.get("quote") or {}
+    name = (
+        str(q.get("200009", "")).strip()
+        or str((rev_res or {}).get("data", {}).get("name", "")).strip()
+        or str((inv_res or {}).get("data", {}).get("name", "")).strip()
+        or fallback_name
+        or symbol
+    )
+
+    c_arr = raw_px.get("c") or []
+    o_arr = raw_px.get("o") or []
+    h_arr = raw_px.get("h") or []
+    l_arr = raw_px.get("l") or []
+    v_arr = raw_px.get("v") or []
+
+    bars = []
+    for i, ts in enumerate(t_arr):
+        c = _safe_float(c_arr[i] if i < len(c_arr) else None)
+        if not c or c <= 0:
+            continue
+        o = _safe_float(o_arr[i] if i < len(o_arr) else None) or c
+        h = _safe_float(h_arr[i] if i < len(h_arr) else None) or c
+        l = _safe_float(l_arr[i] if i < len(l_arr) else None) or c
+        v = _safe_float(v_arr[i] if i < len(v_arr) else None) or 0.0
+        d = dt.datetime.fromtimestamp(ts, TW_TZ)
+        bars.append({
+            "ts": ts,
+            "date": d.strftime("%Y-%m-%d"),
+            "open": o,
+            "high": max(h, c, o),
+            "low": min(l, c, o),
+            "close": c,
+            "vol": max(0.0, v),
+        })
+    bars.sort(key=lambda x: x["ts"])
+    if not bars:
+        return None
+
+    q_price = _safe_float(q.get("6")) or _safe_float(q.get("220026"))
+    if q_price is not None and q_price <= 0:
+        q_price = None
+    q_prev = _safe_float(q.get("21"))
+    if q_prev is not None and q_prev <= 0:
+        q_prev = None
+    q_chg = _safe_float(q.get("56"))
+
+    last_bar = bars[-1]
+    prev_bar = bars[-2] if len(bars) >= 2 else last_bar
+    live_price = q_price or last_bar["close"]
+    prev_close = q_prev or prev_bar["close"]
+    change_pct = q_chg if q_chg is not None else (((live_price - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0)
+
+    # Revenue
+    rev_rows = []
+    if rev_res and rev_res.get("statusCode") == 200:
+        rd = rev_res.get("data") or {}
+        rt = rd.get("time") or []
+        sm = (rd.get("datasets") or {}).get("saleMonth") or []
+        yoy_api = (rd.get("datasets") or {}).get("yoy") or []
+        for i in range(min(len(rt), len(sm))):
+            val = _safe_float(sm[i])
+            if not val or val <= 0:
+                continue
+            yv = _safe_float(yoy_api[i]) if i < len(yoy_api) else None
+            rev_rows.append({"ts": rt[i], "revenue": val, "yoyApi": yv})
+        rev_rows.sort(key=lambda x: x["ts"])
+
+    # Investors
+    inv_rows = []
+    if inv_res and inv_res.get("statusCode") == 200:
+        id_ = inv_res.get("data") or {}
+        it_ts = id_.get("time") or []
+        ds = id_.get("datasets") or {}
+        it_a, qf_a, br_a = ds.get("it") or [], ds.get("qfii") or [], ds.get("brk") or []
+        for i, ts in enumerate(it_ts):
+            d_str = dt.datetime.fromtimestamp(ts, TW_TZ).strftime("%Y-%m-%d")
+            inv_rows.append({
+                "ts": ts,
+                "date": d_str,
+                "it": int(_safe_float(it_a[i]) or 0) if i < len(it_a) else 0,
+                "qfii": int(_safe_float(qf_a[i]) or 0) if i < len(qf_a) else 0,
+                "brk": int(_safe_float(br_a[i]) or 0) if i < len(br_a) else 0,
+            })
+        inv_rows.sort(key=lambda x: x["ts"])
+
+    # Margins
+    margin_qs = []
+    if inc_res and inc_res.get("statusCode") == 200:
+        qi = (inc_res.get("data") or {}).get("quarter") or {}
+        qt = qi.get("time") or []
+        qr, qg, qo, qp = qi.get("revenue") or [], qi.get("totalProfitOp") or [], qi.get("income") or [], qi.get("profit") or []
+        for i in range(len(qt)):
+            rev = _safe_float(qr[i]) if i < len(qr) else None
+            gp = _safe_float(qg[i]) if i < len(qg) else None
+            op = _safe_float(qo[i]) if i < len(qo) else None
+            np_ = _safe_float(qp[i]) if i < len(qp) else None
+            if rev and rev > 0 and gp is not None and op is not None and np_ is not None:
+                margin_qs.append({"ts": qt[i], "gm": gp / rev, "opm": op / rev, "npm": np_ / rev})
+        margin_qs.sort(key=lambda x: x["ts"])
+
+    # EPS
+    eps_qs = []
+    if eps_res and eps_res.get("statusCode") == 200:
+        qe = (eps_res.get("data") or {}).get("quarter") or {}
+        qt = qe.get("time") or []
+        qv = qe.get("eps") or []
+        for i in range(min(len(qt), len(qv))):
+            ts = qt[i]
+            val = _safe_float(qv[i])
+            eps_qs.append({"ts": ts, "effectiveTs": ts + 85 * 86400, "eps": val if val is not None else 0.0, "ttmEps": 0.0})
+        eps_qs.sort(key=lambda x: x["ts"])
+        for i in range(len(eps_qs)):
+            if i >= 3:
+                eps_qs[i]["ttmEps"] = round(sum(eps_qs[i - k]["eps"] for k in range(4)), 2)
+            else:
+                eps_qs[i]["ttmEps"] = round(eps_qs[i]["eps"] * 4.0, 2)
+
+    latest_ttm = eps_qs[-1]["ttmEps"] if eps_qs else None
+    current_pe = (live_price / latest_ttm) if (latest_ttm and latest_ttm > 0.05) else None
+    eps_yoy = None
+    if len(eps_qs) >= 5 and eps_qs[-5]["ttmEps"] > 0 and latest_ttm is not None:
+        eps_yoy = ((latest_ttm - eps_qs[-5]["ttmEps"]) / eps_qs[-5]["ttmEps"]) * 100.0
+
+    pe_pr = None
+    pe_multiples = None
+    plot_bars_3y = bars[-720:]
+    if latest_ttm and latest_ttm > 0.05 and eps_qs and current_pe:
+        daily_pe = []
+        qp_idx = 0
+        for b in plot_bars_3y:
+            while qp_idx + 1 < len(eps_qs) and eps_qs[qp_idx + 1]["effectiveTs"] <= b["ts"]:
+                qp_idx += 1
+            ttm = eps_qs[qp_idx]["ttmEps"]
+            if ttm > 0.05 and b["close"] > 0:
+                pe = b["close"] / ttm
+                if 0 < pe < 250:
+                    daily_pe.append(pe)
+        if len(daily_pe) >= 30:
+            daily_pe.sort()
+            raw_min = daily_pe[min(len(daily_pe) - 1, int(0.05 * (len(daily_pe) - 1)))]
+            raw_max = daily_pe[min(len(daily_pe) - 1, int(0.95 * (len(daily_pe) - 1)))]
+            if raw_max - raw_min < raw_min * 0.35:
+                mid = (raw_max + raw_min) / 2.0
+                raw_min = max(4.0, mid * 0.78)
+                raw_max = mid * 1.22
+            step = (raw_max - raw_min) / 5.0
+            pe_multiples = [round(raw_min + step * k, 1) for k in range(6)]
+            pe_pr = round((sum(1 for p in daily_pe if p <= current_pe) / len(daily_pe)) * 100)
+
+    closes_all = [b["close"] for b in bars]
+    highs_all = [b["high"] for b in bars]
+    lows_all = [b["low"] for b in bars]
+    kd_today = compute_kd(highs_all, lows_all, closes_all)
+    high_3m = max(highs_all[-60:]) if highs_all[-60:] else live_price
+    pullback_3m = ((high_3m - live_price) / high_3m) * 100.0 if high_3m > 0 else 0.0
+
+    mom = qoq = yoy = None
+    if len(rev_rows) >= 2:
+        lr, pr = rev_rows[-1], rev_rows[-2]
+        if pr["revenue"] > 0:
+            mom = ((lr["revenue"] - pr["revenue"]) / pr["revenue"]) * 100.0
+        if lr["yoyApi"] is not None:
+            yoy = lr["yoyApi"]
+        elif len(rev_rows) >= 13 and rev_rows[-13]["revenue"] > 0:
+            yoy = ((lr["revenue"] - rev_rows[-13]["revenue"]) / rev_rows[-13]["revenue"]) * 100.0
+        if len(rev_rows) >= 6:
+            cq = sum(rev_rows[-1 - k]["revenue"] for k in range(3))
+            pq = sum(rev_rows[-4 - k]["revenue"] for k in range(3))
+            if pq > 0:
+                qoq = ((cq - pq) / pq) * 100.0
+
+    return {
+        "symbol": symbol,
+        "name": name,
+        "livePrice": round(live_price, 2),
+        "changePct": round(change_pct, 2),
+        "bars": bars[-260:],
+        "revRows": rev_rows[-24:],
+        "invRows": inv_rows[-20:],
+        "marginQuarters": margin_qs[-6:],
+        "latestTtmEps": latest_ttm,
+        "currentPe": round(current_pe, 1) if current_pe else None,
+        "pePr": pe_pr,
+        "peMultiples": pe_multiples,
+        "epsYoy": eps_yoy,
+        "kdToday": kd_today,
+        "pullback3m": round(pullback_3m, 1),
+        "mom": mom,
+        "qoq": qoq,
+        "yoy": yoy,
+    }
+
+
+def _tier(score: int) -> str:
+    return "S" if score >= 80 else ("A" if score >= 65 else "B")
+
+
+def _top_reasons(items: list[tuple[int, str]], limit: int = 4) -> list[str]:
+    pos = sorted([x for x in items if x[0] > 0], key=lambda x: -x[0])
+    neg = [x for x in items if x[0] < 0]
+    sel = pos[: max(1, limit - len(neg))] + neg
+    return [x[1] for x in sel]
+
+
+def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
+    bars = b["bars"]
+    n = len(bars)
+    if n < 61:
+        return None
+    closes = [x["close"] for x in bars]
+    highs = [x["high"] for x in bars]
+    opens = [x["open"] for x in bars]
+    lows = [x["low"] for x in bars]
+    vols = [x["vol"] for x in bars]
+
+    kd_full = compute_kd(highs, lows, closes)
+    k_arr = kd_full["kArr"]
+    k_today = kd_full["kToday"]
+    k_yest = k_arr[-2] if n >= 2 else k_today
+
+    c_t, c_y = closes[-1], closes[-2]
+    h_t, o_t, l_t = highs[-1], opens[-1], lows[-1]
+    v_t, v_y = vols[-1], vols[-2]
+    rng = max(0.0, h_t - l_t)
+    lower_shadow = min(o_t, c_t) - l_t
+    body = abs(c_t - o_t)
+
+    def ma(days: int, off: int = 0) -> float:
+        return sum(closes[n - off - days : n - off]) / days
+
+    ma5, ma10, ma20, ma60 = ma(5), ma(10), ma(20), ma(60)
+    ma5_y, ma10_y, ma20_y, ma60_y = ma(5, 1), ma(10, 1), ma(20, 1), ma(60, 1)
+    stood_t = c_t >= ma5 and c_t >= ma10 and c_t >= ma20 and c_t >= ma60
+    stood_y = c_y >= ma5_y and c_y >= ma10_y and c_y >= ma20_y and c_y >= ma60_y
+
+    matches_ma = stood_t and not stood_y
+    matches_on_board = stood_t and ((c_t - ma5) / c_t) < 0.03
+    vol_avg5 = sum(vols[-6:-1]) / 5.0
+    vol_ratio = (v_t / vol_avg5) if vol_avg5 > 0 else 0.0
+    matches_vol = v_t > v_y and v_t > vol_avg5
+
+    dist_ma20 = ((c_t - ma20) / ma20) * 100.0 if ma20 > 0 else 0.0
+    pb = b["pullback3m"]
+
+    matches_support = (
+        c_t < c_y and c_t >= ma20 and ma20 > ma20_y and v_t > vol_avg5 * 0.7
+        and l_t < ma20 and lower_shadow >= c_t * 0.004 and lower_shadow >= body * 0.5
+    )
+    prev20_low = min(lows[max(0, n - 21) : n - 1]) if n >= 2 else l_t
+    matches_spring = (l_t < prev20_low) and (c_t > prev20_low) and (c_t >= o_t or (rng > 0 and lower_shadow >= rng * 0.35))
+
+    matches_kd_div = False
+    if n >= 26:
+        if (
+            min(lows[n - 5 : n]) <= min(lows[n - 25 : n - 5]) * 1.02
+            and min(k_arr[n - 5 : n]) >= min(k_arr[n - 25 : n - 5]) + 6.0
+            and k_today < 50 and k_today >= k_yest
+        ):
+            matches_kd_div = True
+
+    matches_neg_bias = dist_ma20 <= -10.0 and (c_t >= o_t or c_t > c_y or lower_shadow >= body * 0.6)
+    matches_reclaim5 = c_y < ma5_y and c_t >= ma5 and c_t >= o_t and k_today < 55
+    matches_climax = vol_ratio >= 1.5 and rng > 0 and lower_shadow >= rng * 0.45 and lower_shadow >= c_t * 0.015
+    is_3_down = n >= 6 and closes[-2] < closes[-3] and closes[-3] < closes[-4] and closes[-4] < closes[-5]
+    matches_dryup = is_3_down and vol_ratio <= 0.85 and c_t >= c_y * 0.995 and k_today < 35
+
+    max_prev_1y = max(closes[:-1])
+    matches_sky = stood_t and c_t >= max_prev_1y
+    matches_pre_sky = stood_t and c_t < max_prev_1y and c_t * 1.03 >= max_prev_1y
+
+    matches_tomorrow = False
+    if not stood_t:
+        target = c_t * 1.03
+        if all(target >= (sum(closes[n - (d - 1) : n]) / (d - 1)) for d in (5, 10, 20, 60)):
+            matches_tomorrow = True
+
+    matches_bo = b["mom"] is not None and b["mom"] >= 18.0
+    ma_max, ma_min = max(ma5, ma10, ma20, ma60), min(ma5, ma10, ma20, ma60)
+    matches_tight = ma_min > 0 and ((ma_max - ma_min) / ma_min) <= 0.03
+
+    # Margins & Anti-Fake-Left
+    mq = b["marginQuarters"]
+    matches_margins_rising = False
+    gm_yoy_diff = gm_qoq_diff = None
+    margin_drop = False
+    if mq:
+        q_n = mq[-1]
+        if len(mq) >= 2:
+            q_p = mq[-2]
+            if q_n["gm"] > q_p["gm"] and q_n["opm"] > q_p["opm"] and q_n["npm"] > q_p["npm"]:
+                matches_margins_rising = True
+            gm_qoq_diff = (q_n["gm"] - q_p["gm"]) * 100.0
+        if len(mq) >= 5:
+            gm_yoy_diff = (q_n["gm"] - mq[-5]["gm"]) * 100.0
+        gm_2q_drop = len(mq) >= 3 and q_n["gm"] < mq[-2]["gm"] < mq[-3]["gm"]
+        margin_drop = (gm_yoy_diff is not None and gm_yoy_diff <= -2.0) or gm_2q_drop or (gm_qoq_diff is not None and gm_qoq_diff <= -3.0)
+
+    rr = b["revRows"]
+    rev_yoy3 = []
+    for i in range(max(0, len(rr) - 3), len(rr)):
+        yv = rr[i]["yoyApi"]
+        if yv is None and i >= 12 and rr[i - 12]["revenue"] > 0:
+            yv = ((rr[i]["revenue"] - rr[i - 12]["revenue"]) / rr[i - 12]["revenue"]) * 100.0
+        if yv is not None and math.isfinite(yv):
+            rev_yoy3.append(round(yv, 1))
+    yoy_consec_drop = len(rev_yoy3) == 3 and rev_yoy3[2] < rev_yoy3[1] < rev_yoy3[0] and (rev_yoy3[0] - rev_yoy3[2] >= 8.0)
+    rev_shrink = b["qoq"] is not None and b["qoq"] < -5.0 and b["mom"] is not None and b["mom"] < 0
+    rev_decel = yoy_consec_drop or rev_shrink
+
+    inv = b["invRows"]
+    inst20_it = sum(x["it"] for x in inv[-20:])
+    inst20_qf = sum(x["qfii"] for x in inv[-20:])
+    inst20_net = inst20_it + inst20_qf
+    inst_dual_dump = inst20_it <= -100 and inst20_qf <= -100 and inst20_net <= -300
+    inst_net_dump = not inst_dual_dump and inst20_net <= -800
+    inst_it_dump = not inst_dual_dump and not inst_net_dump and inst20_it <= -400
+    inst_accum = inst20_it >= 100 and inst20_qf >= 100
+
+    inst_turn_buy = False
+    ahxin_s = ahxin_m = ahxin_h = False
+    if inv:
+        last_inv = inv[-1]
+        prev_inv = inv[-2] if len(inv) >= 2 else None
+        if prev_inv and (prev_inv["it"] + prev_inv["qfii"]) < 0 and (last_inv["it"] + last_inv["qfii"]) > 0:
+            inst_turn_buy = True
+        elif not prev_inv and (last_inv["it"] > 0 or last_inv["qfii"] > 0):
+            inst_turn_buy = True
+        if len(inv) >= 3:
+            last3 = inv[-3:]
+            if all(x["it"] > 0 for x in last3):
+                net3 = sum(x["it"] for x in last3)
+                by_date = {x["date"]: x["vol"] for x in bars[-10:]}
+                vol3 = sum(by_date.get(x["date"], 0.0) for x in last3) or sum(vols[-3:])
+                ratio = (net3 / vol3) if vol3 > 0 else 0.0
+                if ratio >= 0.15:
+                    ahxin_h = True
+                elif ratio >= 0.10:
+                    ahxin_m = True
+                elif ratio >= 0.05:
+                    ahxin_s = True
+
+    kd = b["kdToday"]
+    pe_cheap = b["pePr"] is not None and b["pePr"] <= 25
+    pe_low = b["pePr"] is not None and b["pePr"] <= 35
+    is_left = pe_cheap or (kd["matchesKdOversold"] and (pe_low or pb >= 20.0)) or (kd["matchesKdLowZone"] and pe_low) or (pb >= 30.0 and (pe_low or kd["kToday"] < 35))
+    is_rebound = any([
+        matches_spring, matches_kd_div, matches_neg_bias, matches_reclaim5, matches_climax,
+        matches_dryup, matches_support, kd["matchesKdGoldLow"], matches_tomorrow,
+        (15.0 <= pb < 20.0 and kd["matchesKdGold"]),
+    ])
+    is_right = any([matches_ma, matches_sky, matches_pre_sky, matches_on_board, (matches_tight and stood_t), kd["matchesKdPassivate"], ahxin_h, ahxin_m, ahxin_s])
+
+    return {
+        "symbol": b["symbol"], "name": b["name"], "livePrice": b["livePrice"], "changePct": b["changePct"],
+        "pePr": b["pePr"], "currentPe": b["currentPe"], "epsYoy": b["epsYoy"],
+        "kToday": kd["kToday"], "kdInfo": kd, "pullback3m": pb, "distMa20Pct": dist_ma20, "volRatio": vol_ratio,
+        "yoy": b["yoy"], "matchesMarginsRising": matches_margins_rising,
+        "marginDrop": margin_drop, "revDecel": rev_decel,
+        "instDualDump": inst_dual_dump, "instNetDump": inst_net_dump, "instItDump": inst_it_dump, "instAccum": inst_accum,
+        "instTurnBuy": inst_turn_buy,
+        "matchesSpring": matches_spring, "matchesKdDivergence": matches_kd_div, "matchesPullbackSupport": matches_support,
+        "matchesReclaim5MA": matches_reclaim5, "matchesTomorrow": matches_tomorrow,
+        "matchesClimaxHammer": matches_climax, "matchesExhaustionDoji": matches_dryup,
+        "matchesMA": matches_ma, "matchesSky": matches_sky, "matchesPreSky": matches_pre_sky,
+        "matchesTightSeam": matches_tight, "matchesOnBoard": matches_on_board, "matchesVolume": matches_vol,
+        "matchesAhXinHard": ahxin_h, "matchesAhXinMedium": ahxin_m, "matchesAhXinSoft": ahxin_s,
+        "matchesBo": matches_bo, "matchesJet": False,
+        "isLeft": is_left, "isRebound": is_rebound, "isRight": is_right,
+    }
+
+
+def get_risk_flags(s: dict[str, Any]) -> list[str]:
+    flags = []
+    if s["epsYoy"] is not None and s["epsYoy"] <= -5:
+        flags.append("EPS下滑")
+    if s["marginDrop"]:
+        flags.append("毛利承壓")
+    if s["revDecel"]:
+        flags.append("營收減速")
+    if s["instDualDump"]:
+        flags.append("土洋同賣")
+    elif s["instNetDump"]:
+        flags.append("法人賣超")
+    elif s["instItDump"]:
+        flags.append("投信調節")
+    return flags
+
+
+def score_left(s: dict[str, Any]) -> dict[str, Any]:
+    items: list[tuple[int, str]] = []
+    raw = 0
+    if s["pePr"] is not None:
+        if s["pePr"] <= 10:
+            raw += 35; items.append((35, "PE極低+35"))
+        elif s["pePr"] <= 40:
+            p = round(35 * (40 - s["pePr"]) / 30)
+            if p > 0:
+                raw += p; items.append((p, f"PE低位+{p}"))
+    elif s["pullback3m"] >= 25:
+        raw += 15; items.append((15, "跌深折價+15"))
+
+    if s["kToday"] < 20:
+        raw += 18; items.append((18, "KD超賣+18"))
+    elif s["kToday"] < 45:
+        p = round(18 * (45 - s["kToday"]) / 25)
+        if p > 0:
+            raw += p; items.append((p, f"KD低檔+{p}"))
+
+    if s["pullback3m"] >= 40:
+        raw += 12; items.append((12, "深跌+12"))
+    elif s["pullback3m"] >= 20:
+        p = round(12 * (s["pullback3m"] - 20) / 20)
+        if p > 0:
+            raw += p; items.append((p, f"回檔+{p}"))
+
+    if s["epsYoy"] is not None:
+        if s["epsYoy"] >= 20:
+            raw += 20; items.append((20, "EPS大增+20"))
+        elif s["epsYoy"] >= 5:
+            raw += 12; items.append((12, "EPS向上+12"))
+        elif s["epsYoy"] <= -5:
+            raw -= 25; items.append((-25, "EPS下滑-25"))
+    if s["yoy"] is not None and s["yoy"] > 0:
+        p = 10 if s["yoy"] >= 20 else 6
+        raw += p; items.append((p, f"YoY+{p}"))
+    if s["matchesMarginsRising"]:
+        raw += 5; items.append((5, "三率三升+5"))
+    if s["instAccum"]:
+        raw += 8; items.append((8, "法人低接+8"))
+    if s["marginDrop"]:
+        raw -= 12; items.append((-12, "毛利承壓-12"))
+    if s["revDecel"]:
+        raw -= 10; items.append((-10, "營收減速-10"))
+    if s["instDualDump"]:
+        raw -= 15; items.append((-15, "土洋同賣-15"))
+    elif s["instNetDump"]:
+        raw -= 10; items.append((-10, "法人賣超-10"))
+    elif s["instItDump"]:
+        raw -= 6; items.append((-6, "投信調節-6"))
+
+    sc = max(0, min(100, round(raw)))
+    return {"score": sc, "tier": _tier(sc), "reasons": _top_reasons(items, 4)}
+
+
+def score_rebound(s: dict[str, Any]) -> dict[str, Any]:
+    items: list[tuple[int, str]] = []
+    pat = 0
+    if s["matchesSpring"]: pat += 30; items.append((30, "破底翻"))
+    if s["matchesKdDivergence"]: pat += 30; items.append((30, "KD底背離"))
+    if s["matchesPullbackSupport"]: pat += 25; items.append((25, "回檔有撐"))
+    if s["kdInfo"]["matchesKdGoldLow"]: pat += 22; items.append((22, "低檔金叉"))
+    elif s["kdInfo"]["matchesKdGold"]: pat += 14; items.append((14, "KD金叉"))
+    if s["matchesReclaim5MA"]: pat += 20; items.append((20, "站回5MA"))
+    if s["matchesTomorrow"]: pat += 16; items.append((16, "準備三陽"))
+    pat = min(45, pat)
+
+    ov = 0
+    if s["distMa20Pct"] <= -14: ov += 10; items.append((10, "深負乖離"))
+    elif s["distMa20Pct"] <= -4:
+        p = round(10 * (-s["distMa20Pct"] - 4) / 10)
+        if p > 0: ov += p; items.append((p, "負乖離"))
+    if s["kToday"] < 20: ov += 8; items.append((8, "KD極低"))
+    elif s["kToday"] < 45:
+        p = round(8 * (45 - s["kToday"]) / 25)
+        if p > 0: ov += p; items.append((p, "KD低檔"))
+    if s["matchesClimaxHammer"]: ov += 15; items.append((15, "爆量換手"))
+    elif s["matchesExhaustionDoji"]: ov += 12; items.append((12, "連跌縮量"))
+    elif s["changePct"] >= 2.0 and s["volRatio"] >= 1.1: ov += 8; items.append((8, "帶量反攻"))
+    elif s["changePct"] > 0: ov += 4; items.append((4, "紅K止穩"))
+    ov = min(30, ov)
+
+    chip = 0
+    if s["instTurnBuy"]: chip += 16; items.append((16, "法人轉買"))
+    if s["yoy"] is not None and s["yoy"] > 0:
+        p = 12 if s["yoy"] >= 20 else 9
+        chip += p; items.append((p, "YoY正"))
+    if s["epsYoy"] is not None and s["epsYoy"] >= 5: chip += 7; items.append((7, "EPS成長"))
+    chip = min(25, chip)
+
+    sc = max(0, min(100, round(pat + ov + chip)))
+    return {"score": sc, "tier": _tier(sc), "reasons": _top_reasons(items, 3)}
+
+
+def score_right(s: dict[str, Any]) -> dict[str, Any]:
+    items: list[tuple[int, str]] = []
+    brk = 0
+    if s["matchesMA"]: brk += 28; items.append((28, "三陽開泰"))
+    if s["matchesSky"]: brk += 26; items.append((26, "萬里無雲"))
+    elif s["matchesPreSky"]: brk += 16; items.append((16, "準備新高"))
+    if s["matchesTightSeam"]: brk += 18; items.append((18, "密密縫"))
+    if s["matchesOnBoard"]: brk += 15; items.append((15, "認錯上車"))
+    if s["matchesVolume"]: brk += 10; items.append((10, "放量"))
+    if s["changePct"] >= 3:
+        p = 10 if s["changePct"] >= 6 else 6
+        brk += p; items.append((p, "強勢表態"))
+    brk = min(40, brk)
+
+    inst = 0
+    if s["matchesAhXinHard"]: inst += 28; items.append((28, "阿信超硬"))
+    elif s["matchesAhXinMedium"]: inst += 22; items.append((22, "阿信有硬"))
+    elif s["matchesAhXinSoft"]: inst += 14; items.append((14, "阿信微硬"))
+    if s["matchesJet"]: inst += 18; items.append((18, "類股噴射"))
+    if s["kdInfo"]["matchesKdPassivate"]: inst += 12; items.append((12, "高檔鈍化"))
+    if s["instTurnBuy"]: inst += 8; items.append((8, "法人轉買"))
+    inst = min(35, inst)
+
+    gro = 0
+    if s["matchesMarginsRising"]: gro += 12; items.append((12, "三率三升"))
+    if s["matchesBo"]: gro += 12; items.append((12, "月增勃發"))
+    if s["yoy"] is not None and s["yoy"] > 0:
+        p = 12 if s["yoy"] >= 30 else (9 if s["yoy"] >= 10 else 6)
+        gro += p; items.append((p, "YoY正"))
+    if s["epsYoy"] is not None and s["epsYoy"] >= 10: gro += 8; items.append((8, "EPS成長"))
+    gro = min(25, gro)
+
+    sc = max(0, min(100, round(brk + inst + gro)))
+    return {"score": sc, "tier": _tier(sc), "reasons": _top_reasons(items, 3)}
+
+
+def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | None) -> dict[str, Any]:
+    bars = b["bars"]
+    live = float(b["livePrice"])
+    cost = float(h["cost"])
+    strat = h.get("strategy", "left")
+    trimmed = bool(h.get("trimmed", False))
+    buy_date = str(h.get("buyDate") or tw_today_str())
+    custom_stop = _safe_float(h.get("customStop"))
+    if custom_stop is not None and custom_stop <= 0:
+        custom_stop = None
+
+    pnl_pct = ((live - cost) / cost) * 100.0 if cost > 0 else 0.0
+    closes = [x["close"] for x in bars]
+    closes[-1] = live
+    ma5 = sum(closes[-5:]) / min(5, len(closes))
+    ma10 = sum(closes[-10:]) / min(10, len(closes))
+    ma20 = sum(closes[-20:]) / min(20, len(closes))
+
+    bars_since = [x for x in bars if x["date"] >= buy_date]
+    hold_days = max(1, len(bars_since))
+    high_since = max([cost, live] + [x["high"] for x in bars_since])
+    dd_pct = ((high_since - live) / high_since) * 100.0 if high_since > 0 else 0.0
+
+    level, label, note, defense = "GREEN", "續抱", "", 0.0
+    if strat == "rebound":
+        hard = custom_stop or round(cost * 0.94, 2)
+        defense = max(hard, round(ma5, 2)) if trimmed else hard
+        if live < hard:
+            level, label, note = "RED", "停損", f"破停損 ${hard}"
+        elif trimmed and live < ma5:
+            level, label, note = "RED", "破5MA全清", f"破5MA ${ma5:.1f}"
+        elif hold_days >= 5 and pnl_pct < 3.0:
+            level, label, note = "RED", "時間停損", f"滿{hold_days}日未發動"
+        elif not trimmed and (live >= ma20 * 0.99 or pnl_pct >= 10.0):
+            level, label, note = "YELLOW", "減碼一半", f"達20MA/${ma20:.1f}或+10%"
+        else:
+            note = f"守 ${defense:.1f}（第{hold_days}日）"
+    elif strat == "right":
+        init_stop = custom_stop or round(cost * 0.93, 2)
+        trail10 = round(high_since * 0.90, 2)
+        defense = max(init_stop, round(ma10, 2), trail10) if (trimmed or pnl_pct >= 10.0) else max(init_stop, round(ma10, 2))
+        if live < init_stop:
+            level, label, note = "RED", "停損", f"破硬停損 ${init_stop}"
+        elif live < ma10:
+            level, label, note = "RED", "破10MA", f"破10MA ${ma10:.1f}"
+        elif high_since >= cost * 1.10 and dd_pct >= 10.0:
+            level, label, note = "RED", "移動停利", f"自高點${high_since:.1f}回檔-{dd_pct:.1f}%"
+        elif not trimmed and pnl_pct >= 15.0:
+            level, label, note = "YELLOW", "減碼1/3", f"獲利+{pnl_pct:.1f}%鎖利"
+        elif a and a["distMa20Pct"] >= 20.0 and a["changePct"] <= -2.0:
+            level, label, note = "YELLOW", "過熱減碼", f"正乖離+{a['distMa20Pct']:.1f}%轉弱"
+        else:
+            note = f"守 ${defense:.1f}，趨勢完好別亂賣"
+    else:
+        hard = custom_stop or round(cost * 0.85, 2)
+        defense = hard
+        fund_break = bool(a and ((a["epsYoy"] is not None and a["epsYoy"] <= -5) or (a["marginDrop"] and a["instDualDump"])))
+        if live < hard:
+            level, label, note = "RED", "停損", f"破左側停損 ${hard}"
+        elif fund_break:
+            level, label, note = "RED", "基本面破功", "EPS轉衰或毛利跌+土洋同賣"
+        elif b["pePr"] is not None and b["pePr"] >= 75:
+            level, label, note = "RED", "PE昂貴全清", f"PE PR{b['pePr']}%"
+        elif trimmed and live < ma20:
+            level, label, note = "RED", "破20MA全清", f"破20MA ${ma20:.1f}"
+        elif not trimmed and ((b["pePr"] is not None and b["pePr"] >= 55) or pnl_pct >= 20.0):
+            level, label, note = "YELLOW", "減碼一半", f"PE PR{b['pePr']}%" if (b["pePr"] is not None and b["pePr"] >= 55) else f"獲利+{pnl_pct:.1f}%"
+        else:
+            pe_txt = f"PR{b['pePr']}%" if b["pePr"] is not None else "-"
+            note = f"基本面OK（PE {pe_txt}），守${defense:.1f}"
+
+    buf_pct = ((live - defense) / defense) * 100.0 if defense > 0 else 0.0
+    return {
+        "symbol": b["symbol"], "name": b["name"], "strategy": strat,
+        "livePrice": live, "cost": cost, "pnlPct": pnl_pct,
+        "defense": defense, "bufferPct": buf_pct,
+        "level": level, "label": label, "note": note,
+    }
+
+
+def send_line_push(token: str, user_id: str, text: str) -> None:
+    body = json.dumps({
+        "to": user_id,
+        "messages": [{"type": "text", "text": text[:4900]}],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        LINE_PUSH_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        print(f"LINE push HTTP {resp.status}")
+
+
+def main() -> int:
+    dry_run = "--dry-run" in sys.argv
+    use_sample = "--sample-holdings" in sys.argv
+    force_send = os.environ.get("FORCE_SEND", "0") == "1"
+
+    is_open, latest_date = check_taiwan_market_open()
+    print(f"Taiwan today={tw_today_str()}, latest 2330 bar={latest_date}, market_open={is_open}")
+    if not is_open and not force_send and not dry_run:
+        print("Taiwan stock market appears closed today; skipping LINE alert.")
+        return 0
+
+    # Holdings input
+    holdings: list[dict[str, Any]] = []
+    if use_sample:
+        holdings = [
+            {"symbol": "3131", "strategy": "left", "cost": 1200.0, "qty": 1, "buyDate": "2026-11-15", "trimmed": False},
+            {"symbol": "3189", "strategy": "right", "cost": 110.0, "qty": 2, "buyDate": "2026-12-01", "trimmed": False},
+            {"symbol": "2330", "strategy": "rebound", "cost": 1000.0, "qty": 1, "buyDate": "2026-12-10", "trimmed": False},
+        ]
+    else:
+        raw_h = os.environ.get("HOLDINGS_JSON", "").strip()
+        if raw_h:
+            try:
+                parsed = json.loads(raw_h)
+                if isinstance(parsed, list):
+                    holdings = [x for x in parsed if isinstance(x, dict) and x.get("symbol") and _safe_float(x.get("cost"))]
+            except Exception as exc:
+                print(f"Warning: invalid HOLDINGS_JSON ({exc})")
+
+    # Watchlist decrypt (strictly in memory)
+    name_map: dict[str, str] = {}
+    groups: list[dict[str, Any]] = []
+    pass_env = os.environ.get("AHWINGO_PASS", "").strip()
+    if pass_env:
+        try:
+            name_map, groups = decrypt_watchlist_in_memory(pass_env)
+            print(f"Decrypted watchlist in memory: {len(name_map)} symbols, {len(groups)} groups.")
+        except Exception as exc:
+            print(f"Warning: failed to decrypt watchlist ({exc})")
+
+    target_syms = sorted(set(list(name_map.keys()) + [str(h["symbol"]).upper() for h in holdings]))
+    bundles: dict[str, dict[str, Any]] = {}
+    if target_syms:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+            futs = {ex.submit(fetch_stock_bundle, s, name_map.get(s, "")): s for s in target_syms}
+            for fut in concurrent.futures.as_completed(futs):
+                sym = futs[fut]
+                try:
+                    b = fut.result()
+                    if b:
+                        bundles[sym] = b
+                except Exception:
+                    pass
+    print(f"Fetched {len(bundles)} / {len(target_syms)} stock bundles.")
+
+    # Sector jet detection
+    jet_syms: set[str] = set()
+    for g in groups:
+        syms = g.get("symbols") or []
+        chgs = [bundles[s]["changePct"] for s in syms if s in bundles]
+        if chgs and (sum(chgs) / len(chgs)) >= 3.0:
+            jet_syms.update(syms)
+
+    # Analyze all
+    analyzed: dict[str, dict[str, Any]] = {}
+    left_clean, rebound_all, right_all = [], [], []
+    for sym, b in bundles.items():
+        a = analyze_stock(b)
+        if not a:
+            continue
+        if sym in jet_syms:
+            a["matchesJet"] = True
+        a["leftEval"] = score_left(a)
+        a["reboundEval"] = score_rebound(a)
+        a["rightEval"] = score_right(a)
+        analyzed[sym] = a
+        if sym in name_map:
+            if a["isLeft"] and not get_risk_flags(a):
+                left_clean.append(a)
+            if a["isRebound"]:
+                rebound_all.append(a)
+            if a["isRight"] or a["matchesJet"]:
+                right_all.append(a)
+
+    # Evaluate holdings
+    strat_tag = {"left": "左側", "rebound": "反彈", "right": "右側"}
+    red_lines, yel_lines, grn_lines = [], [], []
+    for h in holdings:
+        sym = str(h["symbol"]).upper()
+        b = bundles.get(sym)
+        if not b:
+            continue
+        ev = evaluate_holding(h, b, analyzed.get(sym))
+        line = (
+            f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左側')}] "
+            f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%)\n  → {ev['label']}：{ev['note']}"
+        )
+        if ev["level"] == "RED":
+            red_lines.append(line)
+        elif ev["level"] == "YELLOW":
+            yel_lines.append(line)
+        else:
+            grn_lines.append(line)
+
+    # Build message
+    parts = [f"🍱 AhWinGo 午間戰報 ({tw_now_label()})", "━━━━━━━━━━━━"]
+    if holdings:
+        parts.append(f"【🎒 持股行動燈號｜🔴{len(red_lines)} 🟡{len(yel_lines)} 🟢{len(grn_lines)}】")
+        if red_lines:
+            parts.append("🔴 建議今日賣出／停損：\n" + "\n".join(red_lines))
+        if yel_lines:
+            parts.append("🟡 建議分批停利：\n" + "\n".join(yel_lines))
+        if grn_lines:
+            parts.append("🟢 安心續抱（禁止恐慌）：\n" + "\n".join(grn_lines))
+    else:
+        parts.append("【🎒 持股行動燈號】\n尚未設定 HOLDINGS_JSON（可於網頁「我的持股」一鍵複製 JSON 填入 GitHub Secret）")
+
+    if name_map:
+        def fmt_top(arr: list[dict[str, Any]], key: str) -> str:
+            top = sorted(arr, key=lambda x: -x[key]["score"])[:3]
+            if not top:
+                return "  (今日無符合標的)"
+            medals = ["🥇", "🥈", "🥉"]
+            lines = []
+            for i, s in enumerate(top):
+                ev = s[key]
+                rs = "·".join(ev["reasons"][:3])
+                lines.append(f"  {medals[i]} {s['symbol']} {s['name']} {ev['tier']}{ev['score']}分 ({rs})")
+            return "\n".join(lines)
+
+        parts.append("━━━━━━━━━━━━")
+        parts.append("【🎯 今日三大策略 Top 3】")
+        parts.append("💎 左側零硬傷：\n" + fmt_top(left_clean, "leftEval"))
+        parts.append("⚡ 搶反彈：\n" + fmt_top(rebound_all, "reboundEval"))
+        parts.append("🚀 右側大波段：\n" + fmt_top(right_all, "rightEval"))
+
+    parts.append("━━━━━━━━━━━━")
+    parts.append(f"📊 開啟儀表板：{DASHBOARD_URL}")
+    msg = "\n\n".join(parts)
+    if len(msg) > 4500:
+        msg = msg[:4450] + "\n...(內容過長已截斷)"
+
+    if dry_run:
+        print("\n=== DRY RUN LINE MESSAGE ===")
+        print(msg)
+        print(f"=== LENGTH: {len(msg)} chars ===")
+        return 0
+
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    user_id = os.environ.get("LINE_USER_ID", "").strip()
+    if not token or not user_id:
+        print("Error: LINE_CHANNEL_ACCESS_TOKEN or LINE_USER_ID secret is missing.", file=sys.stderr)
+        return 1
+
+    send_line_push(token, user_id, msg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

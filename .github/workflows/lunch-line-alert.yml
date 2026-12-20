@@ -1,0 +1,38 @@
+name: AhWinGo Lunch LINE Alert
+
+on:
+  schedule:
+    # Mon-Fri 04:05 UTC = 12:05 Asia/Taipei
+    - cron: '5 4 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: 'Force send even on Taiwan market holidays'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  lunch-alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run lunch alert and push to LINE
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          HOLDINGS_JSON: ${{ secrets.HOLDINGS_JSON }}
+          AHWINGO_PASS: ${{ secrets.AHWINGO_PASS }}
+          FORCE_SEND: ${{ github.event_name == 'workflow_dispatch' && inputs.force_send && '1' || '0' }}
+        run: python scripts/lunch_alert.py
