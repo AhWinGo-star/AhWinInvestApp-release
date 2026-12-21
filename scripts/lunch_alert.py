@@ -851,6 +851,13 @@ def main() -> int:
     use_sample_multi = "--sample-multi" in sys.argv
     force_send = os.environ.get("FORCE_SEND", "0") == "1"
 
+    # Safety guard: never send automatic lunch alerts outside 11:30-13:35 Asia/Taipei
+    now_tw = dt.datetime.now(TW_TZ)
+    mins_tw = now_tw.hour * 60 + now_tw.minute
+    if not (11 * 60 + 30 <= mins_tw <= 13 * 60 + 35) and not force_send and not dry_run:
+        print(f"Outside lunch window (11:30-13:35 Asia/Taipei, now={now_tw.strftime('%H:%M')}); skipping automatic push.")
+        return 0
+
     is_open, latest_date = check_taiwan_market_open()
     print(f"Taiwan today={tw_today_str()}, latest 2330 bar={latest_date}, market_open={is_open}")
     if not is_open and not force_send and not dry_run:

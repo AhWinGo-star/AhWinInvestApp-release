@@ -1,13 +1,10 @@
 name: AhWinGo Lunch LINE Alert
 
 on:
-  schedule:
-    # Mon-Fri 04:05 UTC = 12:05 Asia/Taipei
-    - cron: '5 4 * * 1-5'
   workflow_dispatch:
     inputs:
       force_send:
-        description: 'Force send even on Taiwan market holidays'
+        description: 'Force send even on Taiwan market holidays or outside lunch window'
         required: false
         default: true
         type: boolean
@@ -35,5 +32,5 @@ jobs:
           HOLDINGS_API_URL: ${{ secrets.HOLDINGS_API_URL }}
           HOLDINGS_JSON: ${{ secrets.HOLDINGS_JSON }}
           AHWINGO_PASS: ${{ secrets.AHWINGO_PASS }}
-          FORCE_SEND: ${{ github.event_name == 'workflow_dispatch' && inputs.force_send && '1' || '0' }}
+          FORCE_SEND: ${{ (inputs.force_send == true || inputs.force_send == 'true') && '1' || '0' }}
         run: python scripts/lunch_alert.py
