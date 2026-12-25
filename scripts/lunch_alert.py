@@ -201,6 +201,39 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _nearest_split_factor(ratio: float) -> float:
+    factors = [10.0, 5.0, 4.0, 3.0, 2.5, 2.0, 1.5, 1.25, 1.2, 1.1, 1/1.1, 1/1.2, 1/1.25, 1/1.5, 1/2.0, 1/2.5, 1/3.0, 1/4.0, 1/5.0, 1/10.0]
+    best = min(factors, key=lambda f: abs(ratio - f) / f)
+    return best if (abs(ratio - best) / best) <= 0.08 else ratio
+
+
+def adjust_corporate_actions(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    if len(bars) < 2:
+        return events
+    for i in range(len(bars) - 1, 0, -1):
+        prev_c = float(bars[i - 1]["close"])
+        cur_o = float(bars[i]["open"]) if bars[i]["open"] > 0 else float(bars[i]["close"])
+        if prev_c <= 0 or cur_o <= 0:
+            continue
+        raw_ratio = cur_o / prev_c
+        if raw_ratio < 0.88 or raw_ratio > 1.12:
+            factor = _nearest_split_factor(raw_ratio)
+            if abs(factor - 1.0) > 0.02:
+                events.append({
+                    "date": bars[i]["date"], "rawPrevClose": round(prev_c, 2),
+                    "rawOpen": round(cur_o, 2), "ratio": round(raw_ratio, 4), "factor": round(factor, 4),
+                })
+                for j in range(i):
+                    bars[j]["open"] *= factor
+                    bars[j]["high"] *= factor
+                    bars[j]["low"] *= factor
+                    bars[j]["close"] *= factor
+                    bars[j]["vol"] /= factor
+    events.reverse()
+    return events
+
+
 def fetch_stock_bundle(symbol: str, fallback_name: str = "") -> dict[str, Any] | None:
     now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
     from_ts = now_ts - 86400 * 1120
@@ -260,6 +293,7 @@ def fetch_stock_bundle(symbol: str, fallback_name: str = "") -> dict[str, Any] |
     bars.sort(key=lambda x: x["ts"])
     if not bars:
         return None
+    corp_actions = adjust_corporate_actions(bars)
 
     q_price = _safe_float(q.get("6")) or _safe_float(q.get("220026"))
     if q_price is not None and q_price <= 0:
@@ -400,6 +434,7 @@ def fetch_stock_bundle(symbol: str, fallback_name: str = "") -> dict[str, Any] |
         "livePrice": round(live_price, 2),
         "changePct": round(change_pct, 2),
         "bars": bars[-260:],
+        "corpActions": corp_actions,
         "revRows": rev_rows[-24:],
         "invRows": inv_rows[-20:],
         "marginQuarters": margin_qs[-6:],
@@ -904,29 +939,47 @@ def fetch_multi_user_data(api_url: str) -> dict[str, Any] | None:
         "modelHoldings": [m for m in (data.get("modelHoldings") or []) if isinstance(m, dict) and m.get("symbol") and _safe_float(m.get("entryPrice"))],
         "modelTrades": [t for t in (data.get("modelTrades") or []) if isinstance(t, dict) and t.get("symbol")],
         "weeklyReports": [w for w in (data.get("weeklyReports") or []) if isinstance(w, dict)],
+        "missedSignals": [x for x in (data.get("missedSignals") or []) if isinstance(x, dict) and x.get("symbol")],
     }
 
 
-def detect_market_regime(twse_closes: list[float]) -> dict[str, Any]:
-    mp = CFG["modelPortfolio"]
-    exp_map = mp.get("maxExposureByRegime") or {"right": 1.0, "rebound": 0.8, "left": 0.4}
-    if not twse_closes or len(twse_closes) < 22:
-        return {"regime": "rebound", "label": "修正震盪盤", "emoji": "⚡", "maxExposure": float(exp_map["rebound"]), "desc": "資料不足預設防守反彈（上限8成）"}
-    n = len(twse_closes)
+def _single_index_state(closes: list[float], buf_pct: float) -> str:
+    if not closes or len(closes) < 22:
+        return "rebound"
+    n = len(closes)
 
     def ma(days: int, off: int = 0) -> float:
-        sl = twse_closes[max(0, n - off - days) : n - off]
+        sl = closes[max(0, n - off - days) : n - off]
         return sum(sl) / len(sl)
 
-    c = twse_closes[-1]
+    c, c_prev = closes[-1], closes[-2]
     ma20, ma20p = ma(20, 0), ma(20, 1)
     has60 = n >= 62
     ma60 = ma(60, 0) if has60 else 0.0
     ma60p = ma(60, 1) if has60 else 0.0
-    if c >= ma20 and ma20 >= ma20p and (not has60 or c >= ma60):
-        return {"regime": "right", "label": "多頭順風盤", "emoji": "🚀", "maxExposure": float(exp_map["right"]), "desc": "加權站穩20MA/60MA，上限10成（最後2成限S級）"}
-    if has60 and c < ma60 and ma60 < ma60p:
-        return {"regime": "left", "label": "深度錯殺盤", "emoji": "💎", "maxExposure": float(exp_map["left"]), "desc": "加權破季線下彎，只留4成嚴選左側（6成現金）"}
+    buf = (buf_pct or 1.5) / 100.0
+    if has60 and ((c < ma60 and c_prev < ma60p) or c < ma60 * (1.0 - buf)) and ma60 < ma60p:
+        return "left"
+    if c >= ma20 and ma20 >= ma20p and (not has60 or c >= ma60 * (1.0 - buf * 0.5)):
+        return "right"
+    return "rebound"
+
+
+def detect_market_regime(twse_closes: list[float], tpex_closes: list[float] | None = None) -> dict[str, Any]:
+    mp = CFG["modelPortfolio"]
+    exp_map = mp.get("maxExposureByRegime") or {"right": 1.0, "divergent": 0.65, "rebound": 0.8, "left": 0.4}
+    buf_pct = float(mp.get("regimeBufferPct", 1.5))
+    if not twse_closes or len(twse_closes) < 22:
+        return {"regime": "rebound", "label": "修正震盪盤", "emoji": "⚡", "maxExposure": float(exp_map["rebound"]), "desc": "資料不足預設防守反彈（上限8成）"}
+    tw_st = _single_index_state(twse_closes, buf_pct)
+    otc_st = _single_index_state(tpex_closes, buf_pct) if (tpex_closes and len(tpex_closes) >= 22) else tw_st
+
+    if tw_st == "left":
+        return {"regime": "left", "label": "深度錯殺盤", "emoji": "💎", "maxExposure": float(exp_map["left"]), "desc": "加權破季線確認下彎，只留4成嚴選左側（6成現金）"}
+    if tw_st == "right" and otc_st == "left":
+        return {"regime": "rebound", "label": "權值強中小弱", "emoji": "⚖️", "maxExposure": float(exp_map.get("divergent", 0.65)), "desc": "加權強但櫃買破季線，保守上限6.5成"}
+    if tw_st == "right":
+        return {"regime": "right", "label": "多頭順風盤", "emoji": "🚀", "maxExposure": float(exp_map["right"]), "desc": "加權站穩20MA/60MA且櫃買無破線，上限10成（最後2成限S級）"}
     return {"regime": "rebound", "label": "修正震盪盤", "emoji": "⚡", "maxExposure": float(exp_map["rebound"]), "desc": "加權震盪修正，上限8成主攻跌深反彈"}
 
 
@@ -1050,12 +1103,13 @@ def _fmt_price(v: float) -> str:
     return f"{v:.0f}" if v >= 100 and abs(v - round(v)) < 0.05 else f"{v:.1f}"
 
 
-def _build_entry_snapshot(s: dict[str, Any], strat: str, regime_info: dict[str, str], score: int, tier: str, is_outlier: bool, group_name: str) -> str:
+def _build_entry_snapshot(s: dict[str, Any], strat: str, regime_info: dict[str, Any], score: int, tier: str, is_outlier: bool, group_name: str, is_cyclical: bool = False) -> str:
     snap = {
-        "v": CFG.get("version", "1.4.0"),
+        "v": CFG.get("version", "1.6.0"),
         "regime": regime_info["regime"],
         "market": s.get("market", "TWSE"),
         "group": group_name,
+        "cyclical": bool(is_cyclical),
         "strategy": strat,
         "score": score,
         "tier": tier,
@@ -1110,7 +1164,9 @@ def step_model_portfolio(
     existing_holdings: list[dict[str, Any]],
     existing_trades: list[dict[str, Any]],
     existing_weeklies: list[dict[str, Any]],
+    existing_missed: list[dict[str, Any]],
     group_by_symbol: dict[str, str],
+    cyclical_set: set[str],
     twse_price: float | None,
     tpex_price: float | None,
     bundles: dict[str, dict[str, Any]],
@@ -1120,9 +1176,11 @@ def step_model_portfolio(
     right_all: list[dict[str, Any]],
 ) -> dict[str, Any]:
     mp = CFG["modelPortfolio"]
-    cfg_ver = str(CFG.get("version", "1.5.0"))
+    cfg_ver = str(CFG.get("version", "1.6.0"))
     init_cap = float(_safe_float(portfolio_state.get("initialCapital")) or mp.get("initialCapital", 20000000))
     min_buy_pct = float(mp.get("minBuyEquityPct", 0.03))
+    max_part_rate = float(mp.get("maxParticipationRate", 0.10))
+    max_missed_day = int(mp.get("maxMissedPerDay", 5))
     max_exposure = float(regime_info.get("maxExposure", 0.80))
     last2_thr = float(mp.get("lastTwoTenthsThreshold", 0.80))
     last2_min_sc = int(mp.get("lastTwoTenthsMinScore", 80))
@@ -1200,6 +1258,35 @@ def step_model_portfolio(
         }
         ev = evaluate_holding(h_eval_in, b, analyzed.get(sym))
         live = float(b["livePrice"])
+        # Auto-apply any unapplied corporate action (split / 除權息) occurring on/after entryDate!
+        last_adj_date = str(mh.get("lastAdjDate") or "")
+        for ca in (b.get("corpActions") or []):
+            ca_dt = str(ca.get("date") or "")
+            if ca_dt >= entry_date and ca_dt > last_adj_date:
+                fac = float(ca.get("factor") or 1.0)
+                if fac > 0 and abs(fac - 1.0) > 0.02:
+                    entry_price = round(entry_price * fac, 2)
+                    shares = max(1, round(shares / fac))
+                    last_adj_date = ca_dt
+                    mh = dict(mh)
+                    mh["entryPrice"] = entry_price
+                    mh["shares"] = shares
+                    mh["lastAdjDate"] = ca_dt
+                    mh["highSince"] = round(float(_safe_float(mh.get("highSince")) or entry_price) * fac, 2)
+                    mh["lowSince"] = round(float(_safe_float(mh.get("lowSince")) or entry_price) * fac, 2)
+                    if not already_ran_today:
+                        new_trades.append({
+                            "timestamp": ts_now, "date": run_date, "action": "除權息調整", "symbol": sym,
+                            "name": ev["name"], "strategy": strat, "price": entry_price, "units": units,
+                            "shares": shares, "amountTwd": 0, "realizedTwd": 0, "entryPrice": entry_price,
+                            "realizedPnlPct": "", "realizedUnitPct": "",
+                            "note": f"事件日{ca_dt} 還原係數{fac:.4f}",
+                            "configVersion": str(mh.get("configVersion") or cfg_ver), "snapshotJson": "",
+                        })
+                    ev = evaluate_holding(
+                        {"symbol": sym, "strategy": strat, "cost": entry_price, "buyDate": entry_date, "trimmed": trimmed, "customStop": _safe_float(mh.get("customStop"))},
+                        b, analyzed.get(sym),
+                    )
         high_since = max(float(_safe_float(mh.get("highSince")) or entry_price), entry_price, live)
         low_since = min(float(_safe_float(mh.get("lowSince")) or entry_price), entry_price, live)
         mfe_pct = round(((high_since - entry_price) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
@@ -1317,17 +1404,31 @@ def step_model_portfolio(
     )
 
     picks: list[dict[str, Any]] = []
+    missed_today: list[dict[str, Any]] = []
     remaining_budget = budget_avail
     running_mv = held_mv_after_exits
+    liq_capped_notes: list[str] = []
+
     for p in cand_picks:
+        s = p["stock"]
+        r = p["ranges"]
+        g_name = group_by_symbol.get(s["symbol"], "")
         if remaining_budget < min_buy_twd:
-            break
-        # Final 20% in bull market (80% -> 100%) reserved strictly for S-tier (>=80) picks!
+            missed_today.append({"date": run_date, "symbol": s["symbol"], "name": s["name"], "strategy": p["strategy"], "score": p["score"], "entryMid": r["buyMid"], "reason": "水位或現金已滿", "configVersion": cfg_ver})
+            continue
         projected_exp = (running_mv + min(target_per_pick, remaining_budget)) / equity_mid if equity_mid > 0 else 1.0
         if projected_exp > last2_thr + 1e-6 and p["score"] < last2_min_sc:
+            missed_today.append({"date": run_date, "symbol": s["symbol"], "name": s["name"], "strategy": p["strategy"], "score": p["score"], "entryMid": r["buyMid"], "reason": "最後2成限S級", "configVersion": cfg_ver})
             continue
-        r = p["ranges"]
-        alloc = min(target_per_pick, remaining_budget)
+        # Liquidity participation cap: single order <= 10% of 5-day average daily turnover (TWD)
+        vol5_lots = float(s.get("volAvg5") or 0.0)
+        avg_turnover_twd = vol5_lots * 1000.0 * float(s["livePrice"])
+        liq_cap_twd = (avg_turnover_twd * max_part_rate) if avg_turnover_twd > 0 else target_per_pick
+        alloc = min(target_per_pick, remaining_budget, liq_cap_twd)
+        if alloc < min_buy_twd:
+            missed_today.append({"date": run_date, "symbol": s["symbol"], "name": s["name"], "strategy": p["strategy"], "score": p["score"], "entryMid": r["buyMid"], "reason": f"流動性不足(均額{_fmt_wan(avg_turnover_twd)})", "configVersion": cfg_ver})
+            liq_capped_notes.append(f"{s['name']}(均額{_fmt_wan(avg_turnover_twd)})")
+            continue
         buy_shares = int(math.floor(alloc / (r["buyMid"] * (1.0 + buy_fee_rate))))
         if buy_shares <= 0:
             continue
@@ -1337,15 +1438,14 @@ def step_model_portfolio(
         p_copy = dict(p)
         p_copy["shares"] = buy_shares
         p_copy["amountTwd"] = actual_cost
+        p_copy["liqCapped"] = (liq_cap_twd < target_per_pick)
         picks.append(p_copy)
         remaining_budget -= actual_cost
-        running_mv += buy_shares * float(p["stock"]["livePrice"])
+        running_mv += buy_shares * float(s["livePrice"])
 
         if not already_ran_today:
-            s = p["stock"]
-            g_name = group_by_symbol.get(s["symbol"], "")
             rs_clean = "·".join(_clean_reason(x) for x in s[{"left": "leftEval", "rebound": "reboundEval", "right": "rightEval"}[p["strategy"]]]["reasons"][:3])
-            snap_json = _build_entry_snapshot(s, p["strategy"], regime_info, p["score"], p["tier"], p["isOutlier"], g_name)
+            snap_json = _build_entry_snapshot(s, p["strategy"], regime_info, p["score"], p["tier"], p["isOutlier"], g_name, s["symbol"] in cyclical_set)
             cash -= actual_cost
             next_holdings.append({
                 "symbol": s["symbol"], "name": s["name"], "strategy": p["strategy"],
@@ -1353,7 +1453,7 @@ def step_model_portfolio(
                 "units": round(actual_cost / (equity_mid * 0.10), 2) if equity_mid > 0 else 1.0,
                 "shares": buy_shares, "costBasis": actual_cost,
                 "trimmed": False, "highSince": r["buyMid"], "lowSince": r["buyMid"],
-                "customStop": "", "reason": rs_clean, "configVersion": cfg_ver, "updatedAt": ts_now,
+                "lastAdjDate": "", "customStop": "", "reason": rs_clean, "configVersion": cfg_ver, "updatedAt": ts_now,
             })
             new_trades.append({
                 "timestamp": ts_now, "date": run_date, "action": "買進", "symbol": s["symbol"],
@@ -1361,9 +1461,65 @@ def step_model_portfolio(
                 "units": round(actual_cost / (equity_mid * 0.10), 2) if equity_mid > 0 else 1.0,
                 "shares": buy_shares, "amountTwd": actual_cost, "realizedTwd": "",
                 "entryPrice": r["buyMid"], "realizedPnlPct": "", "realizedUnitPct": "",
-                "note": f"區間${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])} {buy_shares:,}股{' (破格)' if p['isOutlier'] else ''}{' (降檔)' if cooldown_active else ''}",
+                "note": f"區間${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])} {buy_shares:,}股{' (流動性縮量)' if p_copy['liqCapped'] else ''}{' (破格)' if p['isOutlier'] else ''}{' (降檔)' if cooldown_active else ''}",
                 "configVersion": cfg_ver, "snapshotJson": snap_json,
             })
+
+    # Also capture top unpicked A/S candidates into MissedSignals (up to maxMissedPerDay) for counterfactual review
+    picked_syms_all = {p["stock"]["symbol"] for p in picks} | held_syms
+    pool_cur = {"left": left_clean, "rebound": rebound_all, "right": right_all}[regime_info["regime"]]
+    pk_cur = {"left": "leftEval", "rebound": "reboundEval", "right": "rightEval"}[regime_info["regime"]]
+    missed_syms_seen = {m["symbol"] for m in missed_today}
+    for s in sorted(pool_cur, key=lambda x: -x[pk_cur]["score"]):
+        if len(missed_today) >= max_missed_day:
+            break
+        if s["symbol"] in picked_syms_all or s["symbol"] in missed_syms_seen:
+            continue
+        if s[pk_cur]["score"] < mp["minPickScore"]:
+            break
+        r_m = calc_trade_ranges(regime_info["regime"], s["livePrice"], s["ma5"], s["ma20"])
+        why = "漲停鎖死" if s["changePct"] >= limit_move else ("同產業上限" if sector_counts.get(group_by_symbol.get(s["symbol"], ""), 0) >= int(mp.get("maxPerSector", 2)) else "名額已滿")
+        missed_today.append({"date": run_date, "symbol": s["symbol"], "name": s["name"], "strategy": regime_info["regime"], "score": s[pk_cur]["score"], "entryMid": r_m["buyMid"], "reason": why, "configVersion": cfg_ver})
+        missed_syms_seen.add(s["symbol"])
+
+    # Backfill 5/10/20 trading-day counterfactual returns on existing MissedSignals
+    updated_missed: list[dict[str, Any]] = []
+    for m in existing_missed:
+        m2 = dict(m)
+        sym = str(m2.get("symbol", "")).upper()
+        ep = float(_safe_float(m2.get("entryMid")) or 0.0)
+        sig_dt = str(m2.get("date") or "")
+        b = bundles.get(sym)
+        if b and ep > 0 and sig_dt:
+            after_bars = [x for x in b["bars"] if x["date"] > sig_dt]
+            if len(after_bars) >= 5 and _safe_float(m2.get("d5Pct")) is None:
+                m2["d5Pct"] = round(((after_bars[4]["close"] - ep) / ep) * 100.0, 2)
+            if len(after_bars) >= 10 and _safe_float(m2.get("d10Pct")) is None:
+                m2["d10Pct"] = round(((after_bars[9]["close"] - ep) / ep) * 100.0, 2)
+            if len(after_bars) >= 20 and _safe_float(m2.get("d20Pct")) is None:
+                m2["d20Pct"] = round(((after_bars[19]["close"] - ep) / ep) * 100.0, 2)
+        updated_missed.append(m2)
+    if not already_ran_today:
+        existing_m_keys = {(str(x.get("date", "")), str(x.get("symbol", "")).upper()) for x in updated_missed}
+        for mt in missed_today:
+            if (mt["date"], mt["symbol"]) not in existing_m_keys:
+                updated_missed.append(mt)
+
+    # Next-day fill/slippage verification on recent BUY trades
+    slippage_updates: list[dict[str, Any]] = []
+    for t in existing_trades:
+        if t.get("action") != "買進" or str(t.get("date", "")) >= run_date:
+            continue
+        sym = str(t.get("symbol", "")).upper()
+        ep = float(_safe_float(t.get("entryPrice")) or _safe_float(t.get("price")) or 0.0)
+        b = bundles.get(sym)
+        if b and ep > 0:
+            day_bars = [x for x in b["bars"] if x["date"] == str(t.get("date", ""))]
+            if day_bars:
+                db = day_bars[0]
+                slip_pct = round(((db["close"] - ep) / ep) * 100.0, 2)
+                touched = (db["low"] <= ep <= db["high"])
+                slippage_updates.append({"date": t.get("date"), "symbol": sym, "slippagePct": slip_pct, "touchedMid": touched})
 
     # 3. Final true TWD mark-to-market & performance stats
     all_trades = list(existing_trades) + list(new_trades)
@@ -1448,6 +1604,10 @@ def step_model_portfolio(
         "nextState": next_state,
         "nextHoldings": next_holdings,
         "newTrades": new_trades,
+        "updatedMissed": updated_missed,
+        "missedTodayCount": len(missed_today),
+        "slippageChecks": len(slippage_updates),
+        "liqCappedNotes": liq_capped_notes,
         "picks": picks,
         "redLines": red_lines,
         "yelLines": yel_lines,
@@ -1609,6 +1769,7 @@ def main() -> int:
     model_holdings: list[dict[str, Any]] = []
     model_trades: list[dict[str, Any]] = []
     weekly_reports: list[dict[str, Any]] = []
+    missed_signals: list[dict[str, Any]] = []
     has_model_schema = False
 
     if "--sample-multi" in sys.argv:
@@ -1636,7 +1797,8 @@ def main() -> int:
             model_holdings = api_data["modelHoldings"]
             model_trades = api_data["modelTrades"]
             weekly_reports = api_data["weeklyReports"]
-            print(f"Loaded Sheets: {len(users)} user(s), modelSchema={has_model_schema}, cash={portfolio_state.get('cash')}, modelHoldings={len(model_holdings)}, modelTrades={len(model_trades)}")
+            missed_signals = api_data["missedSignals"]
+            print(f"Loaded Sheets: {len(users)} user(s), modelSchema={has_model_schema}, cash={portfolio_state.get('cash')}, modelHoldings={len(model_holdings)}, modelTrades={len(model_trades)}, missed={len(missed_signals)}")
             if not users and default_uid:
                 users = [{"userId": default_uid, "nickname": "", "active": True, "notifyMode": "daily"}]
         else:
@@ -1669,7 +1831,10 @@ def main() -> int:
     if tpex_data:
         bench_parts.append(f"櫃買{tpex_chg:+.1f}%")
     bench_label = " ".join(bench_parts)
-    regime_info = detect_market_regime(twse_data["closes"] if twse_data else [])
+    regime_info = detect_market_regime(
+        twse_data["closes"] if twse_data else [],
+        tpex_data["closes"] if tpex_data else [],
+    )
     print(f"Benchmarks: {bench_label or 'unavailable'} | Regime: {regime_info['label']}")
 
     # Fetch market bundles ONCE for watchlist + model holdings
@@ -1721,21 +1886,25 @@ def main() -> int:
             if a["isRight"] or a["matchesJet"]:
                 right_all.append(a)
 
-    # Primary sector map for concentration guard (max 2 per sector)
+    # Primary sector & cyclical sets
     group_by_symbol: dict[str, str] = {}
+    cyclical_set: set[str] = set(CFG.get("cyclicalSymbols") or [])
+    cyc_groups = set(CFG.get("cyclicalGroups") or [])
     for g in groups:
         g_name = str(g.get("name") or "")
         for s in (g.get("symbols") or []):
             if s not in group_by_symbol:
                 group_by_symbol[s] = g_name
+            if g_name in cyc_groups:
+                cyclical_set.add(s)
 
-    # Step autonomous real-capital (2,000萬) portfolio ledger (v1.5)
+    # Step autonomous real-capital (2,000萬) portfolio ledger (v1.6)
     run_date = tw_today_str()
     is_friday = (now_tw.isoweekday() == 5)
     show_weekly = is_friday or force_weekly
     sim = step_model_portfolio(
         run_date, regime_info, portfolio_state, model_holdings, model_trades, weekly_reports,
-        group_by_symbol,
+        missed_signals, group_by_symbol, cyclical_set,
         twse_data["price"] if twse_data else None,
         tpex_data["price"] if tpex_data else None,
         bundles, analyzed, left_clean, rebound_all, right_all,
@@ -1743,7 +1912,7 @@ def main() -> int:
 
     msg = build_model_message(regime_info, bench_label, sim, show_weekly=show_weekly)
 
-    # Sync updated portfolio state/holdings/trades/weekly report back to Google Sheets
+    # Sync updated portfolio state/holdings/trades/missed/weekly report back to Google Sheets
     if not dry_run and api_url:
         if has_model_schema:
             sync_model_to_sheets(api_url, {
@@ -1751,6 +1920,7 @@ def main() -> int:
                 "portfolioState": sim["nextState"],
                 "modelHoldings": sim["nextHoldings"],
                 "newTrades": sim["newTrades"],
+                "missedSignals": sim["updatedMissed"][-200:],
                 "weeklyReport": sim["weeklyRow"] if show_weekly else None,
             })
         else:
