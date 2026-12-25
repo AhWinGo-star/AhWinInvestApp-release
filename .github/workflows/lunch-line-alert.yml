@@ -8,6 +8,11 @@ on:
         required: false
         default: true
         type: boolean
+      force_weekly:
+        description: 'Force include weekly settlement summary'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -33,4 +38,5 @@ jobs:
           HOLDINGS_JSON: ${{ secrets.HOLDINGS_JSON }}
           AHWINGO_PASS: ${{ secrets.AHWINGO_PASS }}
           FORCE_SEND: ${{ (inputs.force_send == true || inputs.force_send == 'true') && '1' || '0' }}
+          FORCE_WEEKLY: ${{ (inputs.force_weekly == true || inputs.force_weekly == 'true') && '1' || '0' }}
         run: python scripts/lunch_alert.py

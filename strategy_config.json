@@ -1,6 +1,25 @@
 {
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "AhWinGo 單一策略參數真相來源 (Single Source of Truth) — 同時供網頁版 ahwingo-pro.html、雲端 lunch_alert.py 與 LINE 機器人同步使用",
+  "modelPortfolio": {
+    "maxUnits": 10.0,
+    "unitPerPick": 1.0,
+    "maxHeldUnits": 8.0,
+    "maxPicksPerDay": 3,
+    "minPickScore": 65,
+    "outlierLeftScore": 80,
+    "outlierLeftMaxPePr": 15,
+    "buyRanges": {
+      "right": { "lowMult": 0.985, "highMult": 1.015 },
+      "rebound": { "lowMult": 0.980, "highMult": 1.005 },
+      "left": { "lowMult": 0.960, "highMult": 1.010 }
+    },
+    "trimRanges": {
+      "right": { "lowPct": 12.0, "highPct": 15.0 },
+      "rebound": { "lowPct": 8.0, "highPct": 10.0 },
+      "left": { "lowPct": 18.0, "highPct": 22.0 }
+    }
+  },
   "benchmarkSymbols": {
     "TWSE": "TWS:TSE01:INDEX",
     "TPEX": "TWS:OTC01:INDEX"
