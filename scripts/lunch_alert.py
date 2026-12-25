@@ -395,7 +395,7 @@ def _top_reasons(items: list[tuple[int, str]], limit: int = 4) -> list[str]:
     return [x[1] for x in sel]
 
 
-def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
+def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0) -> dict[str, Any] | None:
     bars = b["bars"]
     n = len(bars)
     if n < 61:
@@ -416,7 +416,9 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
     v_t, v_y = vols[-1], vols[-2]
     rng = max(0.0, h_t - l_t)
     lower_shadow = min(o_t, c_t) - l_t
+    upper_shadow = h_t - max(o_t, c_t)
     body = abs(c_t - o_t)
+    matches_upper_shadow_reject = rng > 0 and upper_shadow >= rng * 0.5 and c_t < o_t
 
     def ma(days: int, off: int = 0) -> float:
         return sum(closes[n - off - days : n - off]) / days
@@ -433,6 +435,10 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
     matches_vol = v_t > v_y and v_t > vol_avg5
 
     dist_ma20 = ((c_t - ma20) / ma20) * 100.0 if ma20 > 0 else 0.0
+    room_to_ma20 = round(((ma20 - c_t) / c_t) * 100.0, 1) if c_t > 0 else 0.0
+    trend_up = (ma20 >= ma20_y) or (ma60 >= ma60_y)
+    matches_stabilize = (c_t >= ma5) or (c_t >= o_t and k_today >= k_yest)
+    rs_diff = round(b["changePct"] - (bench_chg if math.isfinite(bench_chg) else 0.0), 2)
     pb = b["pullback3m"]
 
     matches_support = (
@@ -520,8 +526,9 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
         elif not prev_inv and (last_inv["it"] > 0 or last_inv["qfii"] > 0):
             inst_turn_buy = True
         if len(inv) >= 3:
+            min_vol = CFG.get("scoring", {}).get("right", {}).get("minVolForAhXin", 0)
             last3 = inv[-3:]
-            if all(x["it"] > 0 for x in last3):
+            if vol_avg5 >= min_vol and all(x["it"] > 0 for x in last3):
                 net3 = sum(x["it"] for x in last3)
                 by_date = {x["date"]: x["vol"] for x in bars[-10:]}
                 vol3 = sum(by_date.get(x["date"], 0.0) for x in last3) or sum(vols[-3:])
@@ -548,6 +555,9 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
         "symbol": b["symbol"], "name": b["name"], "livePrice": b["livePrice"], "changePct": b["changePct"],
         "pePr": b["pePr"], "currentPe": b["currentPe"], "epsYoy": b["epsYoy"],
         "kToday": kd["kToday"], "kdInfo": kd, "pullback3m": pb, "distMa20Pct": dist_ma20, "volRatio": vol_ratio,
+        "volAvg5": vol_avg5, "closeToday": c_t, "ma5": ma5, "ma20": ma20,
+        "roomToMa20Pct": room_to_ma20, "trendUp": trend_up, "rsDiff": rs_diff,
+        "matchesUpperShadowReject": matches_upper_shadow_reject, "matchesStabilize": matches_stabilize,
         "yoy": b["yoy"], "matchesMarginsRising": matches_margins_rising,
         "marginDrop": margin_drop, "revDecel": rev_decel,
         "instDualDump": inst_dual_dump, "instNetDump": inst_net_dump, "instItDump": inst_it_dump, "instAccum": inst_accum,
@@ -580,135 +590,173 @@ def get_risk_flags(s: dict[str, Any]) -> list[str]:
     return flags
 
 
+def _clean_reason(label: str) -> str:
+    return re.sub(r"[+-]\d+$", "", label.replace("⚠️", "")).strip()
+
+
 def score_left(s: dict[str, Any]) -> dict[str, Any]:
+    C = CFG["scoring"]["left"]
     items: list[tuple[int, str]] = []
     raw = 0
     if s["pePr"] is not None:
-        if s["pePr"] <= 10:
-            raw += 35; items.append((35, "PE極低+35"))
-        elif s["pePr"] <= 40:
-            p = round(35 * (40 - s["pePr"]) / 30)
+        if s["pePr"] <= C["peUltraLowPr"]:
+            raw += C["peUltraLowPts"]; items.append((C["peUltraLowPts"], "PE極低"))
+        elif s["pePr"] <= C["peScaleMaxPr"]:
+            p = round(C["peUltraLowPts"] * (C["peScaleMaxPr"] - s["pePr"]) / (C["peScaleMaxPr"] - C["peUltraLowPr"]))
             if p > 0:
-                raw += p; items.append((p, f"PE低位+{p}"))
-    elif s["pullback3m"] >= 25:
-        raw += 15; items.append((15, "跌深折價+15"))
+                raw += p; items.append((p, "PE低位"))
+    elif s["pullback3m"] >= C["noPePullbackMin"]:
+        raw += C["noPePullbackPts"]; items.append((C["noPePullbackPts"], "跌深折價"))
 
     if s["kToday"] < 20:
-        raw += 18; items.append((18, "KD超賣+18"))
-    elif s["kToday"] < 45:
-        p = round(18 * (45 - s["kToday"]) / 25)
+        raw += C["kdOversoldPts"]; items.append((C["kdOversoldPts"], "KD超賣"))
+    elif s["kToday"] < C["kdScaleMax"]:
+        p = round(C["kdOversoldPts"] * (C["kdScaleMax"] - s["kToday"]) / (C["kdScaleMax"] - 20))
         if p > 0:
-            raw += p; items.append((p, f"KD低檔+{p}"))
+            raw += p; items.append((p, "KD低檔"))
 
-    if s["pullback3m"] >= 40:
-        raw += 12; items.append((12, "深跌+12"))
-    elif s["pullback3m"] >= 20:
-        p = round(12 * (s["pullback3m"] - 20) / 20)
+    if s["pullback3m"] >= C["pullbackMaxPct"]:
+        raw += C["pullbackMaxPts"]; items.append((C["pullbackMaxPts"], "深跌"))
+    elif s["pullback3m"] >= C["pullbackMinPct"]:
+        p = round(C["pullbackMaxPts"] * (s["pullback3m"] - C["pullbackMinPct"]) / (C["pullbackMaxPct"] - C["pullbackMinPct"]))
         if p > 0:
-            raw += p; items.append((p, f"回檔+{p}"))
+            raw += p; items.append((p, "回檔"))
+
+    if s["matchesStabilize"]:
+        raw += C["stabilizePts"]; items.append((C["stabilizePts"], "止穩"))
 
     if s["epsYoy"] is not None:
-        if s["epsYoy"] >= 20:
-            raw += 20; items.append((20, "EPS大增+20"))
-        elif s["epsYoy"] >= 5:
-            raw += 12; items.append((12, "EPS向上+12"))
-        elif s["epsYoy"] <= -5:
-            raw -= 25; items.append((-25, "EPS下滑-25"))
+        if s["epsYoy"] >= C["epsHighYoy"]:
+            raw += C["epsHighPts"]; items.append((C["epsHighPts"], "EPS大增"))
+        elif s["epsYoy"] >= C["epsMidYoy"]:
+            raw += C["epsMidPts"]; items.append((C["epsMidPts"], "EPS向上"))
+        elif s["epsYoy"] <= CFG["left"]["epsTrapYoyMax"]:
+            raw += C["epsTrapPenalty"]; items.append((C["epsTrapPenalty"], "EPS下滑"))
     if s["yoy"] is not None and s["yoy"] > 0:
-        p = 10 if s["yoy"] >= 20 else 6
-        raw += p; items.append((p, f"YoY+{p}"))
+        p = C["revYoyHighPts"] if s["yoy"] >= C["revYoyHighMin"] else C["revYoyPosPts"]
+        raw += p; items.append((p, "營收YoY"))
     if s["matchesMarginsRising"]:
-        raw += 5; items.append((5, "三率三升+5"))
+        raw += C["marginsRisingPts"]; items.append((C["marginsRisingPts"], "三率三升"))
     if s["instAccum"]:
-        raw += 8; items.append((8, "法人低接+8"))
+        raw += C["instAccumPts"]; items.append((C["instAccumPts"], "法人低接"))
     if s["marginDrop"]:
-        raw -= 12; items.append((-12, "毛利承壓-12"))
+        raw += C["marginDropPenalty"]; items.append((C["marginDropPenalty"], "毛利承壓"))
     if s["revDecel"]:
-        raw -= 10; items.append((-10, "營收減速-10"))
+        raw += C["revDecelPenalty"]; items.append((C["revDecelPenalty"], "營收減速"))
     if s["instDualDump"]:
-        raw -= 15; items.append((-15, "土洋同賣-15"))
+        raw += C["instDualDumpPenalty"]; items.append((C["instDualDumpPenalty"], "土洋同賣"))
     elif s["instNetDump"]:
-        raw -= 10; items.append((-10, "法人賣超-10"))
+        raw += C["instNetDumpPenalty"]; items.append((C["instNetDumpPenalty"], "法人賣超"))
     elif s["instItDump"]:
-        raw -= 6; items.append((-6, "投信調節-6"))
+        raw += C["instItDumpPenalty"]; items.append((C["instItDumpPenalty"], "投信調節"))
 
     sc = max(0, min(100, round(raw)))
-    return {"score": sc, "tier": _tier(sc), "reasons": _top_reasons(items, 4)}
+    return {"score": sc, "tier": _tier(sc), "reasons": [_clean_reason(r) for r in _top_reasons(items, 4)]}
 
 
 def score_rebound(s: dict[str, Any]) -> dict[str, Any]:
+    C = CFG["scoring"]["rebound"]
     items: list[tuple[int, str]] = []
     pat = 0
-    if s["matchesSpring"]: pat += 30; items.append((30, "破底翻"))
-    if s["matchesKdDivergence"]: pat += 30; items.append((30, "KD底背離"))
-    if s["matchesPullbackSupport"]: pat += 25; items.append((25, "回檔有撐"))
-    if s["kdInfo"]["matchesKdGoldLow"]: pat += 22; items.append((22, "低檔金叉"))
-    elif s["kdInfo"]["matchesKdGold"]: pat += 14; items.append((14, "KD金叉"))
-    if s["matchesReclaim5MA"]: pat += 20; items.append((20, "站回5MA"))
-    if s["matchesTomorrow"]: pat += 16; items.append((16, "準備三陽"))
-    pat = min(45, pat)
+    if s["matchesSpring"]: pat += C["springPts"]; items.append((C["springPts"], "破底翻"))
+    if s["matchesKdDivergence"]: pat += C["kdDivPts"]; items.append((C["kdDivPts"], "KD底背離"))
+    if s["matchesPullbackSupport"]: pat += C["supportPts"]; items.append((C["supportPts"], "回檔有撐"))
+    if s["kdInfo"]["matchesKdGoldLow"]: pat += C["kdGoldLowPts"]; items.append((C["kdGoldLowPts"], "低檔金叉"))
+    elif s["kdInfo"]["matchesKdGold"]: pat += C["kdGoldPts"]; items.append((C["kdGoldPts"], "KD金叉"))
+    if s["matchesReclaim5MA"]: pat += C["reclaim5Pts"]; items.append((C["reclaim5Pts"], "站回5MA"))
+    if s["matchesTomorrow"]: pat += C["tomorrowPts"]; items.append((C["tomorrowPts"], "準備三陽"))
+    pat = min(C["patternCap"], pat)
 
     ov = 0
-    if s["distMa20Pct"] <= -14: ov += 10; items.append((10, "深負乖離"))
-    elif s["distMa20Pct"] <= -4:
-        p = round(10 * (-s["distMa20Pct"] - 4) / 10)
+    if s["distMa20Pct"] <= C["negBiasDeep"]: ov += C["negBiasMaxPts"]; items.append((C["negBiasMaxPts"], "深負乖離"))
+    elif s["distMa20Pct"] <= C["negBiasStart"]:
+        p = round(C["negBiasMaxPts"] * (C["negBiasStart"] - s["distMa20Pct"]) / (C["negBiasStart"] - C["negBiasDeep"]))
         if p > 0: ov += p; items.append((p, "負乖離"))
-    if s["kToday"] < 20: ov += 8; items.append((8, "KD極低"))
-    elif s["kToday"] < 45:
-        p = round(8 * (45 - s["kToday"]) / 25)
+    if s["kToday"] < 20: ov += C["kdLowPts"]; items.append((C["kdLowPts"], "KD極低"))
+    elif s["kToday"] < C["kdScaleMax"]:
+        p = round(C["kdLowPts"] * (C["kdScaleMax"] - s["kToday"]) / (C["kdScaleMax"] - 20))
         if p > 0: ov += p; items.append((p, "KD低檔"))
-    if s["matchesClimaxHammer"]: ov += 15; items.append((15, "爆量換手"))
-    elif s["matchesExhaustionDoji"]: ov += 12; items.append((12, "連跌縮量"))
-    elif s["changePct"] >= 2.0 and s["volRatio"] >= 1.1: ov += 8; items.append((8, "帶量反攻"))
-    elif s["changePct"] > 0: ov += 4; items.append((4, "紅K止穩"))
-    ov = min(30, ov)
+    if s["matchesClimaxHammer"]: ov += C["climaxPts"]; items.append((C["climaxPts"], "爆量換手"))
+    elif s["matchesExhaustionDoji"]: ov += C["dryupPts"]; items.append((C["dryupPts"], "連跌縮量"))
+    elif s["changePct"] >= 2.0 and s["volRatio"] >= 1.1: ov += C["volReboundPts"]; items.append((C["volReboundPts"], "帶量反攻"))
+    elif s["changePct"] > 0: ov += C["greenKPts"]; items.append((C["greenKPts"], "紅K止穩"))
+    ov = min(C["oversoldCap"], ov)
 
     chip = 0
-    if s["instTurnBuy"]: chip += 16; items.append((16, "法人轉買"))
+    if s["instTurnBuy"]: chip += C["instTurnBuyPts"]; items.append((C["instTurnBuyPts"], "法人轉買"))
     if s["yoy"] is not None and s["yoy"] > 0:
-        p = 12 if s["yoy"] >= 20 else 9
-        chip += p; items.append((p, "YoY正"))
-    if s["epsYoy"] is not None and s["epsYoy"] >= 5: chip += 7; items.append((7, "EPS成長"))
-    chip = min(25, chip)
+        p = C["revYoyHighPts"] if s["yoy"] >= C["revYoyHighMin"] else C["revYoyPosPts"]
+        chip += p; items.append((p, "營收YoY"))
+    if s["epsYoy"] is not None and s["epsYoy"] >= C["epsGrowthMin"]:
+        chip += C["epsGrowthPts"]; items.append((C["epsGrowthPts"], "EPS成長"))
+    chip = min(C["chipCap"], chip)
 
-    sc = max(0, min(100, round(pat + ov + chip)))
-    return {"score": sc, "tier": _tier(sc), "reasons": _top_reasons(items, 3)}
+    adj = 0
+    if s["roomToMa20Pct"] >= C["roomGoodMin"]:
+        adj += C["roomGoodPts"]; items.append((C["roomGoodPts"], "反彈空間"))
+    elif 0 <= s["roomToMa20Pct"] < C["roomTightMax"]:
+        adj += C["roomTightPenalty"]; items.append((C["roomTightPenalty"], "空間偏窄"))
+    if s["matchesUpperShadowReject"]:
+        adj += C["upperShadowPenalty"]; items.append((C["upperShadowPenalty"], "上影倒貨"))
+    if s["instDualDump"]:
+        adj += C["instDualDumpPenalty"]; items.append((C["instDualDumpPenalty"], "土洋同賣"))
+    if s["rsDiff"] >= C["rsHighMin"]:
+        adj += C["rsHighPts"]; items.append((C["rsHighPts"], "RS強於0050"))
+    elif s["rsDiff"] >= C["rsMidMin"]:
+        adj += C["rsMidPts"]; items.append((C["rsMidPts"], "RS抗跌"))
+    elif s["rsDiff"] <= C["rsLagMax"]:
+        adj += C["rsLagPenalty"]; items.append((C["rsLagPenalty"], "RS落後"))
+
+    sc = max(0, min(100, round(pat + ov + chip + adj)))
+    return {"score": sc, "tier": _tier(sc), "reasons": [_clean_reason(r) for r in _top_reasons(items, 3)]}
 
 
 def score_right(s: dict[str, Any]) -> dict[str, Any]:
+    C = CFG["scoring"]["right"]
     items: list[tuple[int, str]] = []
     brk = 0
-    if s["matchesMA"]: brk += 28; items.append((28, "三陽開泰"))
-    if s["matchesSky"]: brk += 26; items.append((26, "萬里無雲"))
-    elif s["matchesPreSky"]: brk += 16; items.append((16, "準備新高"))
-    if s["matchesTightSeam"]: brk += 18; items.append((18, "密密縫"))
-    if s["matchesOnBoard"]: brk += 15; items.append((15, "認錯上車"))
-    if s["matchesVolume"]: brk += 10; items.append((10, "放量"))
-    if s["changePct"] >= 3:
-        p = 10 if s["changePct"] >= 6 else 6
+    if s["matchesMA"]: brk += C["maBreakPts"]; items.append((C["maBreakPts"], "三陽開泰"))
+    if s["matchesSky"]: brk += C["skyPts"]; items.append((C["skyPts"], "萬里無雲"))
+    elif s["matchesPreSky"]: brk += C["preSkyPts"]; items.append((C["preSkyPts"], "準備新高"))
+    if s["matchesTightSeam"]: brk += C["tightSeamPts"]; items.append((C["tightSeamPts"], "密密縫"))
+    if s["matchesOnBoard"] and not s["matchesMA"]: brk += C["onBoardPts"]; items.append((C["onBoardPts"], "認錯上車"))
+    if s["matchesVolume"]: brk += C["volPts"]; items.append((C["volPts"], "放量"))
+    if s["changePct"] >= C["chgMidMin"]:
+        p = C["chgStrongPts"] if s["changePct"] >= C["chgStrongMin"] else C["chgMidPts"]
         brk += p; items.append((p, "強勢表態"))
-    brk = min(40, brk)
+    brk = min(C["breakoutCap"], brk)
 
     inst = 0
-    if s["matchesAhXinHard"]: inst += 28; items.append((28, "阿信超硬"))
-    elif s["matchesAhXinMedium"]: inst += 22; items.append((22, "阿信有硬"))
-    elif s["matchesAhXinSoft"]: inst += 14; items.append((14, "阿信微硬"))
-    if s["matchesJet"]: inst += 18; items.append((18, "類股噴射"))
-    if s["kdInfo"]["matchesKdPassivate"]: inst += 12; items.append((12, "高檔鈍化"))
-    if s["instTurnBuy"]: inst += 8; items.append((8, "法人轉買"))
-    inst = min(35, inst)
+    if s["matchesAhXinHard"]: inst += C["ahXinHardPts"]; items.append((C["ahXinHardPts"], "阿信超硬"))
+    elif s["matchesAhXinMedium"]: inst += C["ahXinMedPts"]; items.append((C["ahXinMedPts"], "阿信有硬"))
+    elif s["matchesAhXinSoft"]: inst += C["ahXinSoftPts"]; items.append((C["ahXinSoftPts"], "阿信微硬"))
+    if s["matchesJet"]: inst += C["jetPts"]; items.append((C["jetPts"], "類股噴射"))
+    if s["kdInfo"]["matchesKdPassivate"]: inst += C["kdPassivatePts"]; items.append((C["kdPassivatePts"], "高檔鈍化"))
+    if s["instTurnBuy"]: inst += C["instTurnBuyPts"]; items.append((C["instTurnBuyPts"], "法人轉買"))
+    inst = min(C["instCap"], inst)
 
     gro = 0
-    if s["matchesMarginsRising"]: gro += 12; items.append((12, "三率三升"))
-    if s["matchesBo"]: gro += 12; items.append((12, "月增勃發"))
+    if s["matchesMarginsRising"]: gro += C["marginsRisingPts"]; items.append((C["marginsRisingPts"], "三率三升"))
+    if s["matchesBo"]: gro += C["boPts"]; items.append((C["boPts"], "月增勃發"))
     if s["yoy"] is not None and s["yoy"] > 0:
-        p = 12 if s["yoy"] >= 30 else (9 if s["yoy"] >= 10 else 6)
-        gro += p; items.append((p, "YoY正"))
-    if s["epsYoy"] is not None and s["epsYoy"] >= 10: gro += 8; items.append((8, "EPS成長"))
-    gro = min(25, gro)
+        p = C["revYoyHighPts"] if s["yoy"] >= C["revYoyHighMin"] else (C["revYoyMidPts"] if s["yoy"] >= C["revYoyMidMin"] else C["revYoyPosPts"])
+        gro += p; items.append((p, "營收YoY"))
+    if s["epsYoy"] is not None and s["epsYoy"] >= C["epsGrowthMin"]:
+        gro += C["epsGrowthPts"]; items.append((C["epsGrowthPts"], "EPS成長"))
+    gro = min(C["growthCap"], gro)
 
-    sc = max(0, min(100, round(brk + inst + gro)))
-    return {"score": sc, "tier": _tier(sc), "reasons": _top_reasons(items, 3)}
+    adj = 0
+    if s["trendUp"] is False:
+        adj += C["counterTrendPenalty"]; items.append((C["counterTrendPenalty"], "逆勢反彈"))
+    if s["rsDiff"] >= C["rsHighMin"]:
+        adj += C["rsHighPts"]; items.append((C["rsHighPts"], "RS強於0050"))
+    elif s["rsDiff"] >= C["rsMidMin"]:
+        adj += C["rsMidPts"]; items.append((C["rsMidPts"], "RS勝大盤"))
+    elif s["rsDiff"] <= C["rsLagMax"]:
+        adj += C["rsLagPenalty"]; items.append((C["rsLagPenalty"], "RS落後"))
+
+    sc = max(0, min(100, round(brk + inst + gro + adj)))
+    return {"score": sc, "tier": _tier(sc), "reasons": [_clean_reason(r) for r in _top_reasons(items, 3)]}
 
 
 def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | None) -> dict[str, Any]:
@@ -815,11 +863,12 @@ def build_user_message(
     user_holdings: list[dict[str, Any]],
     bundles: dict[str, dict[str, Any]],
     analyzed: dict[str, dict[str, Any]],
-    top3_section: str,
+    picks_section: str,
+    bench_label: str = "",
     show_setup_hint: bool = False,
 ) -> tuple[str, int, int, int]:
-    strat_tag = {"left": "左側", "rebound": "反彈", "right": "右側"}
-    red_lines, yel_lines, grn_lines = [], [], []
+    strat_tag = {"left": "左", "rebound": "彈", "right": "右"}
+    red_lines, yel_lines, grn_compact = [], [], []
     for h in user_holdings:
         sym = str(h["symbol"]).upper()
         b = bundles.get(sym)
@@ -827,42 +876,46 @@ def build_user_message(
             continue
         ev = evaluate_holding(h, b, analyzed.get(sym))
         qty_txt = f"/{h.get('qty', 1)}張" if h.get("qty") else ""
-        line = (
-            f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左側')}] "
-            f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt})\n  → {ev['label']}：{ev['note']}"
-        )
         if ev["level"] == "RED":
-            red_lines.append(line)
+            red_lines.append(
+                f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左')}] "
+                f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt}) → {ev['label']}（{ev['note']}）"
+            )
         elif ev["level"] == "YELLOW":
-            yel_lines.append(line)
+            yel_lines.append(
+                f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左')}] "
+                f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt}) → {ev['label']}（{ev['note']}）"
+            )
         else:
-            grn_lines.append(line)
+            grn_compact.append(f"{ev['name']}({ev['pnlPct']:+.0f}%)")
 
-    title = f"🍱 AhWinGo 午間戰報｜{nickname} ({tw_now_label()})" if nickname else f"🍱 AhWinGo 午間戰報 ({tw_now_label()})"
-    parts = [title, "━━━━━━━━━━━━"]
+    mmdd = dt.datetime.now(TW_TZ).strftime("%m/%d")
+    bench_txt = f" ({bench_label})" if bench_label else ""
+    title = f"🍱 午報 {mmdd}｜{nickname}{bench_txt}" if nickname else f"🍱 午報 {mmdd}{bench_txt}"
+    parts = [title]
+
     if user_holdings:
-        parts.append(f"【🎒 持股行動燈號｜🔴{len(red_lines)} 🟡{len(yel_lines)} 🟢{len(grn_lines)}】")
+        h_block = [f"🎒 持股｜🔴{len(red_lines)} 🟡{len(yel_lines)} 🟢{len(grn_compact)}"]
         if red_lines:
-            parts.append("🔴 建議今日賣出／停損：\n" + "\n".join(red_lines))
+            h_block.append("🔴 賣出／停損：\n" + "\n".join(red_lines))
         if yel_lines:
-            parts.append("🟡 建議分批停利：\n" + "\n".join(yel_lines))
-        if grn_lines:
-            parts.append("🟢 安心續抱（禁止恐慌）：\n" + "\n".join(grn_lines))
+            h_block.append("🟡 分批停利：\n" + "\n".join(yel_lines))
+        if grn_compact:
+            h_block.append(f"🟢 續抱 {len(grn_compact)}檔：" + "、".join(grn_compact))
+        parts.append("\n".join(h_block))
     elif show_setup_hint:
-        parts.append("【🎒 持股行動燈號】\n尚未登記持股（在 LINE 直接傳「買 6532 68.5 1 左側」即可開始追蹤，打「說明」看完整指令）")
+        parts.append("🎒 尚無追蹤持股（傳「買 6532 68.5 1 左側」登記）")
     else:
-        parts.append("【🎒 持股行動燈號】\n目前無追蹤持股（傳「買 代號 成本 張數 左側」立即登記）")
+        parts.append("🎒 目前無追蹤持股")
 
-    if top3_section:
-        parts.append("━━━━━━━━━━━━")
-        parts.append(top3_section)
+    if picks_section:
+        parts.append(picks_section)
 
-    parts.append("━━━━━━━━━━━━")
-    parts.append(f"💡 隨時回「持股」免費即時查｜📊 {DASHBOARD_URL}")
+    parts.append(f"📊 {DASHBOARD_URL}")
     msg = "\n\n".join(parts)
     if len(msg) > 4500:
-        msg = msg[:4450] + "\n...(內容過長已截斷)"
-    return msg, len(red_lines), len(yel_lines), len(grn_lines)
+        msg = msg[:4450] + "\n...(已截斷)"
+    return msg, len(red_lines), len(yel_lines), len(grn_compact)
 
 
 def send_line_push(token: str, user_id: str, text: str) -> None:
@@ -970,8 +1023,9 @@ def main() -> int:
         except Exception as exc:
             print(f"Warning: failed to decrypt watchlist ({exc})")
 
-    # Fetch market bundles ONCE for all users + watchlist
-    target_syms = sorted(set(list(name_map.keys()) + [str(h["symbol"]).upper() for h in holdings]))
+    # Fetch market bundles ONCE for benchmark + all users + watchlist
+    bench_sym = CFG.get("benchmarkSymbol", "0050")
+    target_syms = sorted(set([bench_sym] + list(name_map.keys()) + [str(h["symbol"]).upper() for h in holdings]))
     bundles: dict[str, dict[str, Any]] = {}
     if target_syms:
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
@@ -986,6 +1040,9 @@ def main() -> int:
                     pass
     print(f"Fetched {len(bundles)} / {len(target_syms)} stock bundles.")
 
+    bench_chg = bundles[bench_sym]["changePct"] if bench_sym in bundles else 0.0
+    bench_label = f"{bench_sym} {bench_chg:+.1f}%" if bench_sym in bundles else ""
+
     # Sector jet detection
     jet_syms: set[str] = set()
     for g in groups:
@@ -994,14 +1051,16 @@ def main() -> int:
         if chgs and (sum(chgs) / len(chgs)) >= 3.0:
             jet_syms.update(syms)
 
+    jet_min_chg = CFG.get("scoring", {}).get("right", {}).get("jetMinStockChg", 2.0)
+
     # Analyze all ONCE
     analyzed: dict[str, dict[str, Any]] = {}
     left_clean, rebound_all, right_all = [], [], []
     for sym, b in bundles.items():
-        a = analyze_stock(b)
+        a = analyze_stock(b, bench_chg)
         if not a:
             continue
-        if sym in jet_syms:
+        if sym in jet_syms and a["changePct"] >= jet_min_chg and a["closeToday"] >= a["ma5"]:
             a["matchesJet"] = True
         a["leftEval"] = score_left(a)
         a["reboundEval"] = score_rebound(a)
@@ -1015,26 +1074,25 @@ def main() -> int:
             if a["isRight"] or a["matchesJet"]:
                 right_all.append(a)
 
-    # Shared Top 3 section
-    top3_section = ""
+    # Shared ultra-slim Top N section (default Top 2, clean indicator names only)
+    top_n = int(CFG.get("report", {}).get("topN", 2))
+    picks_section = ""
     if name_map:
         def fmt_top(arr: list[dict[str, Any]], key: str) -> str:
-            top = sorted(arr, key=lambda x: -x[key]["score"])[:3]
+            top = sorted(arr, key=lambda x: -x[key]["score"])[:top_n]
             if not top:
-                return "  (今日無符合標的)"
-            medals = ["🥇", "🥈", "🥉"]
+                return "  (無符合)"
             lines = []
-            for i, s in enumerate(top):
-                ev = s[key]
-                rs = "·".join(ev["reasons"][:3])
-                lines.append(f"  {medals[i]} {s['symbol']} {s['name']} {ev['tier']}{ev['score']}分 ({rs})")
+            for s in top:
+                rs = "·".join(_clean_reason(r) for r in s[key]["reasons"][:3])
+                lines.append(f"  • {s['symbol']} {s['name']} ({rs})")
             return "\n".join(lines)
 
-        top3_section = "\n\n".join([
-            "【🎯 今日三大策略 Top 3】",
-            "💎 左側零硬傷：\n" + fmt_top(left_clean, "leftEval"),
+        picks_section = "\n".join([
+            f"🎯 精選 Top {top_n}",
+            "💎 左側：\n" + fmt_top(left_clean, "leftEval"),
             "⚡ 搶反彈：\n" + fmt_top(rebound_all, "reboundEval"),
-            "🚀 右側大波段：\n" + fmt_top(right_all, "rightEval"),
+            "🚀 右側：\n" + fmt_top(right_all, "rightEval"),
         ])
 
     # Group holdings by userId
@@ -1059,7 +1117,7 @@ def main() -> int:
         mode = str(u.get("notifyMode", "daily") or "daily").strip()
         u_holdings = holdings_by_uid.get(uid, [])
         msg, red_n, yel_n, _grn_n = build_user_message(
-            nick, u_holdings, bundles, analyzed, top3_section, show_setup_hint=multi_mode
+            nick, u_holdings, bundles, analyzed, picks_section, bench_label=bench_label, show_setup_hint=multi_mode
         )
         if mode == "alert_only" and red_n == 0 and yel_n == 0 and not force_send:
             print(f"Skipping {nick or uid[:6]} (alert_only mode, no RED/YELLOW triggers).")
