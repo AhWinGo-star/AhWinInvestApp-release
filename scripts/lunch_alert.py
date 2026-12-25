@@ -221,7 +221,7 @@ def adjust_corporate_actions(bars: list[dict[str, Any]]) -> list[dict[str, Any]]
             factor = _nearest_split_factor(raw_ratio)
             if abs(factor - 1.0) > 0.02:
                 events.append({
-                    "date": bars[i]["date"], "rawPrevClose": round(prev_c, 2),
+                    "ts": bars[i]["ts"], "date": bars[i]["date"], "rawPrevClose": round(prev_c, 2),
                     "rawOpen": round(cur_o, 2), "ratio": round(raw_ratio, 4), "factor": round(factor, 4),
                 })
                 for j in range(i):
@@ -368,7 +368,16 @@ def fetch_stock_bundle(symbol: str, fallback_name: str = "") -> dict[str, Any] |
             val = _safe_float(qv[i])
             eps_qs.append({"ts": ts, "effectiveTs": ts + 85 * 86400, "eps": val if val is not None else 0.0, "ttmEps": 0.0})
         eps_qs.sort(key=lambda x: x["ts"])
+        # Back-adjust pre-split EPS quarters so PE, EPS YoY & PE River stay accurate (e.g. 6669 緯穎 3:1 split)
+        for ca in corp_actions:
+            ca_ts = ca.get("ts")
+            fac = float(ca.get("factor") or 1.0)
+            if ca_ts and fac > 0 and abs(fac - 1.0) > 0.02:
+                for eq in eps_qs:
+                    if eq["effectiveTs"] <= ca_ts:
+                        eq["eps"] = eq["eps"] * fac
         for i in range(len(eps_qs)):
+            eps_qs[i]["eps"] = round(eps_qs[i]["eps"], 2)
             if i >= 3:
                 eps_qs[i]["ttmEps"] = round(sum(eps_qs[i - k]["eps"] for k in range(4)), 2)
             else:
@@ -920,6 +929,41 @@ def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | N
     }
 
 
+def _roc_to_iso(roc_str: str) -> str:
+    s = re.sub(r"\D", "", str(roc_str or ""))
+    if len(s) == 7:
+        return f"{int(s[:3]) + 1911:04d}-{s[3:5]}-{s[5:7]}"
+    if len(s) == 6:
+        return f"{int(s[:2]) + 1911:04d}-{s[2:4]}-{s[4:6]}"
+    return ""
+
+
+def fetch_official_ex_div_map() -> dict[str, list[dict[str, Any]]]:
+    """Fetch upcoming & recent official TWSE/TPEx ex-dividend schedules (cash & stock dividends)."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    # TWSE TWT48U_ALL
+    twse = http_get_json("https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL", timeout=15)
+    if isinstance(twse, list):
+        for r in twse:
+            sym = str(r.get("Code", "")).strip().upper()
+            d_iso = _roc_to_iso(str(r.get("Date", "")))
+            cash_div = _safe_float(r.get("CashDividend")) or 0.0
+            stk_ratio = _safe_float(r.get("StockDividendRatio")) or 0.0
+            if sym and d_iso and (cash_div > 0 or stk_ratio > 0):
+                out.setdefault(sym, []).append({"date": d_iso, "cashDiv": cash_div, "stockRatio": stk_ratio, "source": "TWSE"})
+    # TPEx exright_prepost
+    tpex = http_get_json("https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost", timeout=20)
+    if isinstance(tpex, list):
+        for r in tpex:
+            sym = str(r.get("SecuritiesCompanyCode", "")).strip().upper()
+            d_iso = _roc_to_iso(str(r.get("ExRrightsExDividendDate", "")))
+            cash_div = _safe_float(r.get("CashDividend")) or 0.0
+            stk_ratio = _safe_float(r.get("StockDividendRatio")) or 0.0
+            if sym and d_iso and (cash_div > 0 or stk_ratio > 0):
+                out.setdefault(sym, []).append({"date": d_iso, "cashDiv": cash_div, "stockRatio": stk_ratio, "source": "TPEX"})
+    return out
+
+
 def fetch_multi_user_data(api_url: str) -> dict[str, Any] | None:
     if not api_url:
         return None
@@ -1165,6 +1209,7 @@ def step_model_portfolio(
     existing_trades: list[dict[str, Any]],
     existing_weeklies: list[dict[str, Any]],
     existing_missed: list[dict[str, Any]],
+    ex_div_map: dict[str, list[dict[str, Any]]],
     group_by_symbol: dict[str, str],
     cyclical_set: set[str],
     twse_price: float | None,
@@ -1287,6 +1332,33 @@ def step_model_portfolio(
                         {"symbol": sym, "strategy": strat, "cost": entry_price, "buyDate": entry_date, "trimmed": trimmed, "customStop": _safe_float(mh.get("customStop"))},
                         b, analyzed.get(sym),
                     )
+        # Official TWSE/TPEx cash dividend handling (catches normal 3%-8% ex-div gaps!)
+        for ex_ev in (ex_div_map.get(sym) or []):
+            ex_dt = str(ex_ev.get("date") or "")
+            cash_div = float(ex_ev.get("cashDiv") or 0.0)
+            if cash_div > 0 and entry_date < ex_dt <= run_date and ex_dt > last_adj_date and shares > 0:
+                div_twd = round(shares * cash_div)
+                entry_price = round(max(0.01, entry_price - cash_div), 2)
+                cost_basis = max(0.0, cost_basis - div_twd)
+                last_adj_date = ex_dt
+                mh = dict(mh)
+                mh["entryPrice"] = entry_price
+                mh["costBasis"] = round(cost_basis)
+                mh["lastAdjDate"] = ex_dt
+                if not already_ran_today:
+                    cash += div_twd
+                    new_trades.append({
+                        "timestamp": ts_now, "date": run_date, "action": "現金股利", "symbol": sym,
+                        "name": ev["name"], "strategy": strat, "price": cash_div, "units": units,
+                        "shares": shares, "amountTwd": div_twd, "realizedTwd": div_twd, "entryPrice": entry_price,
+                        "realizedPnlPct": "", "realizedUnitPct": "",
+                        "note": f"官方{ex_ev.get('source','')}除息{ex_dt} 每股${cash_div:.3f}",
+                        "configVersion": str(mh.get("configVersion") or cfg_ver), "snapshotJson": "",
+                    })
+                ev = evaluate_holding(
+                    {"symbol": sym, "strategy": strat, "cost": entry_price, "buyDate": entry_date, "trimmed": trimmed, "customStop": _safe_float(mh.get("customStop"))},
+                    b, analyzed.get(sym),
+                )
         high_since = max(float(_safe_float(mh.get("highSince")) or entry_price), entry_price, live)
         low_since = min(float(_safe_float(mh.get("lowSince")) or entry_price), entry_price, live)
         mfe_pct = round(((high_since - entry_price) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
@@ -1898,13 +1970,17 @@ def main() -> int:
             if g_name in cyc_groups:
                 cyclical_set.add(s)
 
-    # Step autonomous real-capital (2,000萬) portfolio ledger (v1.6)
+    # Fetch official TWSE/TPEx ex-dividend schedules (catches normal 3%-8% cash dividends)
+    ex_div_map = fetch_official_ex_div_map()
+    print(f"Official ex-div entries loaded: {sum(len(v) for v in ex_div_map.values())} events ({len(ex_div_map)} symbols).")
+
+    # Step autonomous real-capital (2,000萬) portfolio ledger (v1.7)
     run_date = tw_today_str()
     is_friday = (now_tw.isoweekday() == 5)
     show_weekly = is_friday or force_weekly
     sim = step_model_portfolio(
         run_date, regime_info, portfolio_state, model_holdings, model_trades, weekly_reports,
-        missed_signals, group_by_symbol, cyclical_set,
+        missed_signals, ex_div_map, group_by_symbol, cyclical_set,
         twse_data["price"] if twse_data else None,
         tpex_data["price"] if tpex_data else None,
         bundles, analyzed, left_clean, rebound_all, right_all,

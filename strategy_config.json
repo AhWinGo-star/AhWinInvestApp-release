@@ -1,5 +1,5 @@
 {
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "AhWinGo 單一策略參數真相來源 (Single Source of Truth) — 同時供網頁版 ahwingo-pro.html、雲端 lunch_alert.py 與 LINE 機器人同步使用",
   "modelPortfolio": {
     "initialCapital": 20000000,
