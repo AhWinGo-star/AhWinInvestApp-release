@@ -1413,7 +1413,7 @@ def step_model_portfolio(
             exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else round(units / 2.0, 2)
             unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
             yel_lines.append(
-                f"• {sym} {ev['name']}｜賣一半｜${_fmt_price(t_low)}~${_fmt_price(t_high)}"
+                f"• {sym} {ev['name']} (一半)\n　${_fmt_price(t_low)}~${_fmt_price(t_high)}"
             )
             if not already_ran_today:
                 cash += proceeds
@@ -1446,11 +1446,12 @@ def step_model_portfolio(
             exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else units
             unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
             act_txt = "出一半" if exit_half else "全出"
+            disp_tag = "(一半)" if exit_half else "(全部)"
             sell_low = round(live * 0.99, 2)
             sell_high = round(live * 1.005, 2)
             sell_rng_txt = f"${_fmt_price(sell_low)}~${_fmt_price(sell_high)}"
             red_lines.append(
-                f"• {sym} {ev['name']}｜{act_txt}｜{sell_rng_txt}（{ev['label']}）"
+                f"• {sym} {ev['name']} {disp_tag}\n　{sell_rng_txt}（{ev['label']}）"
             )
             if not already_ran_today:
                 cash += proceeds
@@ -1763,40 +1764,37 @@ def build_model_message(
 ) -> str:
     mmdd = dt.datetime.now(TW_TZ).strftime("%m/%d")
     st = sim["stats"]
-    parts = [f"🍱 午報 {mmdd}｜{regime_info['emoji']}{regime_info['label']}"]
+    parts = [f"🍱 午報 {mmdd}\n• {regime_info['label']}"]
 
-    # Today's buy list (pure: who + price range only; internal TWD ledger stays in Google Sheets!)
+    # Today's buy list (mobile-first indented 2-line layout)
     picks = sim["picks"]
     if not picks:
-        parts.append("🎯 今日買進：無（觀望）")
+        parts.append("🎯 今日買進\n• 無（觀望）")
     else:
-        size_lbl = "各0.5成" if sim.get("cooldownActive") else "各1成"
-        lines = [f"🎯 今日買進（{size_lbl}）"]
+        lines = ["🎯 今日買進"]
         for p in picks:
             s = p["stock"]
             r = p["ranges"]
             tag = " (破格)" if p["isOutlier"] else ""
-            lines.append(f"• {s['symbol']} {s['name']}{tag}｜${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}")
+            lines.append(f"• {s['symbol']} {s['name']}{tag}\n　${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}")
         parts.append("\n".join(lines))
 
-    # Today's sell list (pure: who + sell half/all + price range)
+    # Today's sell list (mobile-first indented 2-line layout)
     r_l, y_l, d_l = sim["redLines"], sim["yelLines"], sim.get("deferredLines", [])
     sells = r_l + y_l
     if sells or d_l:
         s_lines = ["📤 今日賣出"]
-        for dl in d_l:
-            s_lines.append(dl)
+        s_lines.extend(d_l)
         s_lines.extend(sells)
         parts.append("\n".join(s_lines))
     else:
-        parts.append("📤 今日賣出：無")
+        parts.append("📤 今日賣出\n• 無")
 
     if show_weekly:
         parts.append(
-            f"📈 週結算：總報酬 {st['totalReturnPct']:+.2f}%｜Alpha {st['alphaTwsePct']:+.2f}%｜勝率 {st['winRatePct']:.0f}%"
+            f"📈 週結算\n• 總報酬 {st['totalReturnPct']:+.2f}%\n• 勝率 {st['winRatePct']:.0f}%"
         )
 
-    parts.append(f"📊 {DASHBOARD_URL}")
     msg = "\n\n".join(parts)
     if len(msg) > 4500:
         msg = msg[:4450] + "\n...(已截斷)"
