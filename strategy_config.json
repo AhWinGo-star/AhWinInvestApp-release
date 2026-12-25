@@ -1,6 +1,20 @@
 {
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "AhWinGo 單一策略參數真相來源 (Single Source of Truth) — 同時供網頁版 ahwingo-pro.html、雲端 lunch_alert.py 與 LINE 機器人同步使用",
+  "intradayVolCurve": [
+    [540, 0.00],
+    [555, 0.16],
+    [570, 0.25],
+    [600, 0.38],
+    [630, 0.48],
+    [660, 0.57],
+    [690, 0.65],
+    [720, 0.72],
+    [750, 0.79],
+    [780, 0.87],
+    [800, 0.94],
+    [810, 1.00]
+  ],
   "modelPortfolio": {
     "initialCapital": 20000000,
     "minBuyEquityPct": 0.03,

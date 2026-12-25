@@ -476,7 +476,30 @@ def _top_reasons(items: list[tuple[int, str]], limit: int = 4) -> list[str]:
     return [x[1] for x in sel]
 
 
-def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0, market: str = "TWSE") -> dict[str, Any] | None:
+def get_intraday_vol_factor(last_bar_date: str, now_mins_tw: int | None = None) -> float:
+    if not last_bar_date or last_bar_date != tw_today_str():
+        return 1.0
+    curve = CFG.get("intradayVolCurve") or [
+        [540, 0.0], [555, 0.16], [570, 0.25], [600, 0.38], [630, 0.48],
+        [660, 0.57], [690, 0.65], [720, 0.72], [750, 0.79], [780, 0.87], [800, 0.94], [810, 1.0],
+    ]
+    if now_mins_tw is None:
+        now_tw = dt.datetime.now(TW_TZ)
+        now_mins_tw = now_tw.hour * 60 + now_tw.minute
+    if now_mins_tw < 540 or now_mins_tw >= 810:
+        return 1.0
+    if now_mins_tw <= 555:
+        return 0.16
+    for i in range(1, len(curve)):
+        m0, f0 = curve[i - 1]
+        m1, f1 = curve[i]
+        if now_mins_tw <= m1:
+            frac = f0 + ((now_mins_tw - m0) / (m1 - m0)) * (f1 - f0)
+            return max(0.16, min(1.0, round(frac, 4)))
+    return 1.0
+
+
+def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0, market: str = "TWSE", now_mins_tw: int | None = None) -> dict[str, Any] | None:
     bars = b["bars"]
     n = len(bars)
     if n < 61:
@@ -512,8 +535,10 @@ def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0, market: str = "TWSE
     matches_ma = stood_t and not stood_y
     matches_on_board = stood_t and ((c_t - ma5) / c_t) < 0.03
     vol_avg5 = sum(vols[-6:-1]) / 5.0
-    vol_ratio = (v_t / vol_avg5) if vol_avg5 > 0 else 0.0
-    matches_vol = v_t > v_y and v_t > vol_avg5
+    intraday_vol_factor = get_intraday_vol_factor(bars[-1]["date"], now_mins_tw)
+    est_vol_t = (v_t / intraday_vol_factor) if intraday_vol_factor < 1.0 else v_t
+    vol_ratio = (est_vol_t / vol_avg5) if vol_avg5 > 0 else 0.0
+    matches_vol = est_vol_t > v_y and est_vol_t > vol_avg5
 
     dist_ma20 = ((c_t - ma20) / ma20) * 100.0 if ma20 > 0 else 0.0
     room_to_ma20 = round(((ma20 - c_t) / c_t) * 100.0, 1) if c_t > 0 else 0.0
@@ -524,7 +549,7 @@ def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0, market: str = "TWSE
     pb = b["pullback3m"]
 
     matches_support = (
-        c_t < c_y and c_t >= ma20 and ma20 > ma20_y and v_t > vol_avg5 * 0.7
+        c_t < c_y and c_t >= ma20 and ma20 > ma20_y and est_vol_t > vol_avg5 * 0.7
         and l_t < ma20 and lower_shadow >= c_t * 0.004 and lower_shadow >= body * 0.5
     )
     prev20_low = min(lows[max(0, n - 21) : n - 1]) if n >= 2 else l_t
@@ -637,7 +662,7 @@ def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0, market: str = "TWSE
         "symbol": b["symbol"], "name": b["name"], "livePrice": b["livePrice"], "changePct": b["changePct"],
         "pePr": b["pePr"], "currentPe": b["currentPe"], "epsYoy": b["epsYoy"],
         "kToday": kd["kToday"], "kdInfo": kd, "pullback3m": pb, "distMa20Pct": dist_ma20, "volRatio": vol_ratio,
-        "volAvg5": vol_avg5, "closeToday": c_t, "ma5": ma5, "ma20": ma20,
+        "volAvg5": vol_avg5, "estVolToday": est_vol_t, "intradayVolFactor": intraday_vol_factor, "closeToday": c_t, "ma5": ma5, "ma20": ma20,
         "roomToMa20Pct": room_to_ma20, "trendUp": trend_up, "rsDiff": rs_diff,
         "market": market, "benchLabel": bench_label,
         "matchesUpperShadowReject": matches_upper_shadow_reject, "matchesStabilize": matches_stabilize,
