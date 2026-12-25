@@ -1412,8 +1412,9 @@ def step_model_portfolio(
             net_pnl = round(((proceeds - alloc_cost) / alloc_cost) * 100.0, 2) if alloc_cost > 0 else 0.0
             exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else round(units / 2.0, 2)
             unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
+            y_reason = "觸及20MA" if ("20MA" in ev["note"] and live >= float(ev.get("defense", 0))) else (f"PE達標" if "PR" in ev["note"] else f"達停利+{int(round(tr['lowPct']))}%")
             yel_lines.append(
-                f"• {sym} {ev['name']} (一半)\n　${_fmt_price(t_low)}~${_fmt_price(t_high)}"
+                f"{sym} {ev['name']} (一半)\n$ {_fmt_price(t_low)}~${_fmt_price(t_high)}\n理由: {y_reason}"
             )
             if not already_ran_today:
                 cash += proceeds
@@ -1451,7 +1452,7 @@ def step_model_portfolio(
             sell_high = round(live * 1.005, 2)
             sell_rng_txt = f"${_fmt_price(sell_low)}~${_fmt_price(sell_high)}"
             red_lines.append(
-                f"• {sym} {ev['name']} {disp_tag}\n　{sell_rng_txt}（{ev['label']}）"
+                f"{sym} {ev['name']} {disp_tag}\n$ {_fmt_price(sell_low)}~${_fmt_price(sell_high)}\n理由: {ev['label']}"
             )
             if not already_ran_today:
                 cash += proceeds
@@ -1766,29 +1767,33 @@ def build_model_message(
     st = sim["stats"]
     parts = [f"🍱 午報 {mmdd}\n• {regime_info['label']}"]
 
-    # Today's buy list (mobile-first indented 2-line layout)
+    # Today's buy list (stock + price range + top 1-2 strongest reasons)
     picks = sim["picks"]
     if not picks:
-        parts.append("🎯 今日買進\n• 無（觀望）")
+        parts.append("🎯 今日買進\n無（觀望）")
     else:
-        lines = ["🎯 今日買進"]
+        eval_key_map = {"left": "leftEval", "rebound": "reboundEval", "right": "rightEval"}
+        blocks = []
         for p in picks:
             s = p["stock"]
             r = p["ranges"]
             tag = " (破格)" if p["isOutlier"] else ""
-            lines.append(f"• {s['symbol']} {s['name']}{tag}\n　${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}")
-        parts.append("\n".join(lines))
+            rs_top = [_clean_reason(x) for x in s[eval_key_map[p["strategy"]]]["reasons"][:2]]
+            rs_txt = "·".join(rs_top) if rs_top else "多因子達標"
+            blocks.append(f"{s['symbol']} {s['name']}{tag}\n$ {_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}\n理由: {rs_txt}")
+        parts.append("🎯 今日買進\n" + "\n\n".join(blocks))
 
-    # Today's sell list (mobile-first indented 2-line layout)
+    # Today's sell list (stock + half/all + price range + exact trigger reason)
     r_l, y_l, d_l = sim["redLines"], sim["yelLines"], sim.get("deferredLines", [])
     sells = r_l + y_l
     if sells or d_l:
-        s_lines = ["📤 今日賣出"]
-        s_lines.extend(d_l)
-        s_lines.extend(sells)
-        parts.append("\n".join(s_lines))
+        s_blocks = []
+        for dl in d_l:
+            s_blocks.append(dl)
+        s_blocks.extend(sells)
+        parts.append("📤 今日賣出\n" + "\n\n".join(s_blocks))
     else:
-        parts.append("📤 今日賣出\n• 無")
+        parts.append("📤 今日賣出\n無")
 
     if show_weekly:
         parts.append(
