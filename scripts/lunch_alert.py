@@ -964,11 +964,27 @@ def select_daily_model_picks(
     right_all: list[dict[str, Any]],
     held_syms: set[str],
     max_slots: int,
+    sector_counts: dict[str, int] | None = None,
+    group_by_symbol: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     mp = CFG["modelPortfolio"]
     slots = min(int(mp["maxPicksPerDay"]), max(0, int(max_slots)))
     if slots == 0:
         return []
+    limit_move = float((mp.get("friction") or {}).get("limitMovePct", 9.5))
+    max_per_sector = int(mp.get("maxPerSector", 2))
+    sec_counts = dict(sector_counts or {})
+    g_map = group_by_symbol or {}
+
+    def can_add_sector(sym: str) -> bool:
+        g = g_map.get(sym, "")
+        return True if not g else sec_counts.get(g, 0) < max_per_sector
+
+    def mark_sector(sym: str) -> None:
+        g = g_map.get(sym, "")
+        if g:
+            sec_counts[g] = sec_counts.get(g, 0) + 1
+
     eval_key = {"left": "leftEval", "rebound": "reboundEval", "right": "rightEval"}
     pool_map = {"left": left_clean, "rebound": rebound_all, "right": right_all}
     picked: list[dict[str, Any]] = []
@@ -980,6 +996,8 @@ def select_daily_model_picks(
             [
                 s for s in left_clean
                 if s["symbol"] not in used
+                and s["changePct"] < limit_move
+                and can_add_sector(s["symbol"])
                 and s["leftEval"]["score"] >= mp["outlierLeftScore"]
                 and s.get("pePr") is not None
                 and s["pePr"] <= mp["outlierLeftMaxPePr"]
@@ -995,6 +1013,7 @@ def select_daily_model_picks(
         [
             s for s in pool_map.get(regime, [])
             if s["symbol"] not in used
+            and s["changePct"] < limit_move
             and s[pk]["score"] >= mp["minPickScore"]
             and (not outlier or s["symbol"] != outlier["symbol"])
         ],
@@ -1003,19 +1022,23 @@ def select_daily_model_picks(
     for s in primary_pool:
         if len(picked) >= primary_slots:
             break
+        if not can_add_sector(s["symbol"]):
+            continue
         picked.append({
             "stock": s, "strategy": regime, "score": s[pk]["score"], "tier": s[pk]["tier"],
             "isOutlier": False, "ranges": calc_trade_ranges(regime, s["livePrice"], s["ma5"], s["ma20"]),
         })
         used.add(s["symbol"])
+        mark_sector(s["symbol"])
 
-    if outlier and len(picked) < slots and outlier["symbol"] not in used:
+    if outlier and len(picked) < slots and outlier["symbol"] not in used and can_add_sector(outlier["symbol"]):
         picked.append({
             "stock": outlier, "strategy": "left", "score": outlier["leftEval"]["score"],
             "tier": outlier["leftEval"]["tier"], "isOutlier": True,
             "ranges": calc_trade_ranges("left", outlier["livePrice"], outlier["ma5"], outlier["ma20"]),
         })
         used.add(outlier["symbol"])
+        mark_sector(outlier["symbol"])
     return picked
 
 
@@ -1023,11 +1046,64 @@ def _fmt_price(v: float) -> str:
     return f"{v:.0f}" if v >= 100 and abs(v - round(v)) < 0.05 else f"{v:.1f}"
 
 
+def _build_entry_snapshot(s: dict[str, Any], strat: str, regime_info: dict[str, str], score: int, tier: str, is_outlier: bool, group_name: str) -> str:
+    snap = {
+        "v": CFG.get("version", "1.4.0"),
+        "regime": regime_info["regime"],
+        "market": s.get("market", "TWSE"),
+        "group": group_name,
+        "strategy": strat,
+        "score": score,
+        "tier": tier,
+        "outlier": is_outlier,
+        "pePr": s.get("pePr"),
+        "pe": s.get("currentPe"),
+        "k": round(float(s.get("kToday", 50.0)), 1),
+        "pb3m": s.get("pullback3m"),
+        "bias20": round(float(s.get("distMa20Pct", 0.0)), 1),
+        "epsYoy": round(float(s["epsYoy"]), 1) if s.get("epsYoy") is not None else None,
+        "yoy": round(float(s["yoy"]), 1) if s.get("yoy") is not None else None,
+        "rs": s.get("rsDiff"),
+        "vol5": round(float(s.get("volAvg5", 0.0)), 0),
+        "trendUp": bool(s.get("trendUp", True)),
+        "flags": {
+            "stabilize": bool(s.get("matchesStabilize")),
+            "spring": bool(s.get("matchesSpring")),
+            "kdDiv": bool(s.get("matchesKdDivergence")),
+            "maBreak": bool(s.get("matchesMA")),
+            "sky": bool(s.get("matchesSky")),
+            "tight": bool(s.get("matchesTightSeam")),
+            "ahxin": bool(s.get("matchesAhXinHard") or s.get("matchesAhXinMedium") or s.get("matchesAhXinSoft")),
+            "jet": bool(s.get("matchesJet")),
+            "upperReject": bool(s.get("matchesUpperShadowReject")),
+        },
+    }
+    return json.dumps(snap, ensure_ascii=False, separators=(",", ":"))
+
+
+def _calc_max_drawdown(equity_series: list[float]) -> float:
+    if not equity_series:
+        return 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for eq in equity_series:
+        if eq > peak:
+            peak = eq
+        dd = eq - peak
+        if dd < max_dd:
+            max_dd = dd
+    return round(max_dd, 2)
+
+
 def step_model_portfolio(
     run_date: str,
     regime_info: dict[str, str],
     existing_holdings: list[dict[str, Any]],
     existing_trades: list[dict[str, Any]],
+    existing_weeklies: list[dict[str, Any]],
+    group_by_symbol: dict[str, str],
+    twse_price: float | None,
+    tpex_price: float | None,
     bundles: dict[str, dict[str, Any]],
     analyzed: dict[str, dict[str, Any]],
     left_clean: list[dict[str, Any]],
@@ -1035,10 +1111,24 @@ def step_model_portfolio(
     right_all: list[dict[str, Any]],
 ) -> dict[str, Any]:
     mp = CFG["modelPortfolio"]
+    cfg_ver = str(CFG.get("version", "1.4.0"))
     max_units = float(mp["maxUnits"])
-    unit_per_pick = float(mp["unitPerPick"])
+    base_unit = float(mp["unitPerPick"])
     max_held_units = float(mp["maxHeldUnits"])
+    fr = mp.get("friction") or {}
+    rt_cost_pct = float(fr.get("roundTripCostPct", 0.3855))  # 3折手續費雙邊 + 0.3% 證交稅
+    limit_move = float(fr.get("limitMovePct", 9.5))
+    loss_pause_n = int(mp.get("consecutiveLossPause", 3))
+    cooldown_mult = float(mp.get("cooldownUnitMult", 0.5))
     ts_now = dt.datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Losing-streak cooldown check across last N sell trades
+    prev_sells = [t for t in existing_trades if t.get("action") in ("賣一半", "出一半", "全出", "部分賣出", "出清")]
+    recent_sells = prev_sells[-loss_pause_n:] if loss_pause_n > 0 else []
+    cooldown_active = len(recent_sells) >= loss_pause_n and all(
+        (float(_safe_float(t.get("realizedPnlPct")) or 0.0)) < 0 for t in recent_sells
+    )
+    unit_per_pick = round(base_unit * cooldown_mult, 2) if cooldown_active else base_unit
 
     # Skip mutating if already recorded for run_date (idempotency guard)
     already_ran_today = any(str(t.get("date", "")).startswith(run_date) for t in existing_trades)
@@ -1048,6 +1138,7 @@ def step_model_portfolio(
     red_lines: list[str] = []
     yel_lines: list[str] = []
     grn_compact: list[str] = []
+    deferred_lines: list[str] = []
     strat_tag = {"left": "左", "rebound": "彈", "right": "右"}
 
     for mh in existing_holdings:
@@ -1069,7 +1160,20 @@ def step_model_portfolio(
         ev = evaluate_holding(h_eval_in, b, analyzed.get(sym))
         live = float(b["livePrice"])
         high_since = max(float(_safe_float(mh.get("highSince")) or entry_price), entry_price, live)
+        low_since = min(float(_safe_float(mh.get("lowSince")) or entry_price), entry_price, live)
+        mfe_pct = round(((high_since - entry_price) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
+        mae_pct = round(((low_since - entry_price) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
+        chg_pct = float(b.get("changePct", 0.0))
         st_lbl = strat_tag.get(strat, "左")
+        exit_snap = json.dumps({"v": cfg_ver, "mfe": mfe_pct, "mae": mae_pct, "regime": regime_info["regime"]}, ensure_ascii=False, separators=(",", ":"))
+
+        # Limit-down lock guard: cannot realistically fill stop-loss if locked at <= -9.5%
+        if ev["level"] == "RED" and chg_pct <= -limit_move:
+            deferred_lines.append(f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} ({chg_pct:+.1f}%) 跌停鎖死順延明日")
+            mh2 = dict(mh)
+            mh2.update({"highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
+            next_holdings.append(mh2)
+            continue
 
         if ev["level"] == "YELLOW" and not trimmed:
             tr = mp["trimRanges"].get(strat, mp["trimRanges"]["left"])
@@ -1078,90 +1182,119 @@ def step_model_portfolio(
             exit_price = round(live if live > t_high else ((t_low + t_high) / 2.0 if live >= t_low else live), 2)
             exit_units = round(units / 2.0, 2)
             remain_units = round(units - exit_units, 2)
-            pnl_pct = round(((exit_price - entry_price) / entry_price) * 100.0, 2)
-            unit_pnl = round(pnl_pct * exit_units, 2)
+            gross_pnl = ((exit_price - entry_price) / entry_price) * 100.0
+            net_pnl = round(gross_pnl - rt_cost_pct, 2)
+            unit_pnl = round(net_pnl * exit_units, 2)
             yel_lines.append(
-                f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} → 賣半 ${_fmt_price(exit_price)} ({pnl_pct:+.1f}%)"
+                f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} → 賣半 ${_fmt_price(exit_price)} (淨{net_pnl:+.1f}%)"
             )
             if not already_ran_today:
                 new_trades.append({
                     "timestamp": ts_now, "date": run_date, "action": "賣一半", "symbol": sym,
                     "name": ev["name"], "strategy": strat, "price": exit_price, "units": exit_units,
-                    "entryPrice": entry_price, "realizedPnlPct": pnl_pct, "realizedUnitPct": unit_pnl,
-                    "note": f"中價停利區 ${_fmt_price(t_low)}~${_fmt_price(t_high)}",
+                    "entryPrice": entry_price, "realizedPnlPct": net_pnl, "realizedUnitPct": unit_pnl,
+                    "note": f"停利區${_fmt_price(t_low)}~${_fmt_price(t_high)} 扣稅費{rt_cost_pct:.2f}%",
+                    "configVersion": str(mh.get("configVersion") or cfg_ver), "snapshotJson": exit_snap,
                 })
                 mh2 = dict(mh)
-                mh2.update({"units": remain_units, "trimmed": True, "highSince": round(high_since, 2), "updatedAt": ts_now})
+                mh2.update({"units": remain_units, "trimmed": True, "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
                 next_holdings.append(mh2)
             else:
                 next_holdings.append(mh)
         elif ev["level"] == "RED":
-            # Mid-line breakdown (Right 10MA before trim) -> exit half; otherwise full exit
             exit_half = (strat == "right" and ev["label"] == "破10MA" and not trimmed and units > 0.5)
             exit_units = round(units / 2.0, 2) if exit_half else units
             remain_units = round(units - exit_units, 2)
-            pnl_pct = round(((live - entry_price) / entry_price) * 100.0, 2)
-            unit_pnl = round(pnl_pct * exit_units, 2)
+            gross_pnl = ((live - entry_price) / entry_price) * 100.0
+            net_pnl = round(gross_pnl - rt_cost_pct, 2)
+            unit_pnl = round(net_pnl * exit_units, 2)
             act_txt = "出一半" if exit_half else "全出"
             red_lines.append(
-                f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} → {act_txt} {ev['label']} {ev['note']} ({pnl_pct:+.1f}%)"
+                f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} → {act_txt} {ev['label']} {ev['note']} (淨{net_pnl:+.1f}%)"
             )
             if not already_ran_today:
                 new_trades.append({
                     "timestamp": ts_now, "date": run_date, "action": act_txt, "symbol": sym,
                     "name": ev["name"], "strategy": strat, "price": live, "units": exit_units,
-                    "entryPrice": entry_price, "realizedPnlPct": pnl_pct, "realizedUnitPct": unit_pnl,
-                    "note": f"{ev['label']} {ev['note']}".strip(),
+                    "entryPrice": entry_price, "realizedPnlPct": net_pnl, "realizedUnitPct": unit_pnl,
+                    "note": f"{ev['label']} {ev['note']} 扣稅費{rt_cost_pct:.2f}%".strip(),
+                    "configVersion": str(mh.get("configVersion") or cfg_ver), "snapshotJson": exit_snap,
                 })
                 if exit_half and remain_units > 0:
                     mh2 = dict(mh)
-                    mh2.update({"units": remain_units, "trimmed": True, "highSince": round(high_since, 2), "updatedAt": ts_now})
+                    mh2.update({"units": remain_units, "trimmed": True, "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
                     next_holdings.append(mh2)
             else:
                 next_holdings.append(mh)
         else:
-            grn_compact.append(f"{ev['name']}({ev['pnlPct']:+.0f}%)")
+            net_unr = ev["pnlPct"] - rt_cost_pct
+            grn_compact.append(f"{ev['name']}({net_unr:+.0f}%)")
             mh2 = dict(mh)
-            mh2.update({"highSince": round(high_since, 2), "updatedAt": ts_now})
+            mh2.update({"highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
             next_holdings.append(mh2)
+
+    # Sector counts of currently held positions
+    sector_counts: dict[str, int] = {}
+    for mh in next_holdings:
+        g = group_by_symbol.get(str(mh["symbol"]).upper(), "")
+        if g:
+            sector_counts[g] = sector_counts.get(g, 0) + 1
 
     held_units_after_exits = round(sum(float(x.get("units") or 0) for x in next_holdings), 2)
     available_slots = int(max(0, math.floor((max_held_units - held_units_after_exits) / unit_per_pick + 1e-9)))
     held_syms = {str(x["symbol"]).upper() for x in next_holdings}
-    picks: list[dict[str, Any]] = []
+    picks = select_daily_model_picks(
+        regime_info["regime"], left_clean, rebound_all, right_all,
+        held_syms, available_slots, sector_counts, group_by_symbol,
+    )
 
     if not already_ran_today:
-        picks = select_daily_model_picks(
-            regime_info["regime"], left_clean, rebound_all, right_all, held_syms, available_slots
-        )
         for p in picks:
             s = p["stock"]
             r = p["ranges"]
+            g_name = group_by_symbol.get(s["symbol"], "")
             rs_clean = "·".join(_clean_reason(x) for x in s[{"left": "leftEval", "rebound": "reboundEval", "right": "rightEval"}[p["strategy"]]]["reasons"][:3])
+            snap_json = _build_entry_snapshot(s, p["strategy"], regime_info, p["score"], p["tier"], p["isOutlier"], g_name)
             next_holdings.append({
                 "symbol": s["symbol"], "name": s["name"], "strategy": p["strategy"],
                 "entryDate": run_date, "entryPrice": r["buyMid"], "units": unit_per_pick,
-                "trimmed": False, "highSince": r["buyMid"], "customStop": "",
-                "reason": rs_clean, "updatedAt": ts_now,
+                "trimmed": False, "highSince": r["buyMid"], "lowSince": r["buyMid"],
+                "customStop": "", "reason": rs_clean, "configVersion": cfg_ver, "updatedAt": ts_now,
             })
             new_trades.append({
                 "timestamp": ts_now, "date": run_date, "action": "買進", "symbol": s["symbol"],
                 "name": s["name"], "strategy": p["strategy"], "price": r["buyMid"], "units": unit_per_pick,
                 "entryPrice": r["buyMid"], "realizedPnlPct": "", "realizedUnitPct": "",
-                "note": f"區間${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}{' (破格)' if p['isOutlier'] else ''}",
+                "note": f"區間${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}{' (破格)' if p['isOutlier'] else ''}{' (降檔)' if cooldown_active else ''}",
+                "configVersion": cfg_ver, "snapshotJson": snap_json,
             })
-    else:
-        picks = select_daily_model_picks(
-            regime_info["regime"], left_clean, rebound_all, right_all, held_syms, available_slots
-        )
 
-    # Calculate 10-unit cumulative performance (realized + unrealized)
+    # Cumulative 10-unit NET performance (after 3折 fees + 0.3% tax)
     all_trades = list(existing_trades) + list(new_trades)
     sell_trades = [t for t in all_trades if t.get("action") in ("賣一半", "出一半", "全出", "部分賣出", "出清")]
     realized_unit_sum = sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades)
     realized_total_pct = round(realized_unit_sum / max_units, 2)
     wins = sum(1 for t in sell_trades if (float(_safe_float(t.get("realizedPnlPct")) or 0.0)) > 0)
     win_rate_pct = round((wins / len(sell_trades)) * 100.0, 1) if sell_trades else 0.0
+    gross_win = sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedUnitPct")) or 0.0)) > 0)
+    gross_loss = abs(sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedUnitPct")) or 0.0)) < 0))
+    profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.9 if gross_win > 0 else 0.0)
+
+    # Average MFE / MAE from recorded exit snapshots
+    mfe_list, mae_list = [], []
+    for t in sell_trades:
+        sj = t.get("snapshotJson")
+        if sj and isinstance(sj, str) and sj.startswith("{"):
+            try:
+                d = json.loads(sj)
+                if d.get("mfe") is not None:
+                    mfe_list.append(float(d["mfe"]))
+                if d.get("mae") is not None:
+                    mae_list.append(float(d["mae"]))
+            except Exception:
+                pass
+    avg_mfe = round(sum(mfe_list) / len(mfe_list), 2) if mfe_list else 0.0
+    avg_mae = round(sum(mae_list) / len(mae_list), 2) if mae_list else 0.0
 
     unrealized_unit_sum = 0.0
     for mh in next_holdings:
@@ -1170,11 +1303,22 @@ def step_model_portfolio(
         u = float(mh.get("units") or 0)
         b = bundles.get(sym)
         if b and ep > 0 and u > 0:
-            unrealized_unit_sum += (((float(b["livePrice"]) - ep) / ep) * 100.0) * u
+            net_unr = (((float(b["livePrice"]) - ep) / ep) * 100.0) - rt_cost_pct
+            unrealized_unit_sum += net_unr * u
     unrealized_total_pct = round(unrealized_unit_sum / max_units, 2)
     total_return_pct = round(realized_total_pct + unrealized_total_pct, 2)
     held_units_final = round(sum(float(x.get("units") or 0) for x in next_holdings), 2)
     cash_units_final = round(max(0.0, max_units - held_units_final), 2)
+
+    # Benchmark Alpha vs start of WeeklyReport history
+    bench_start_twse = float(_safe_float(existing_weeklies[0].get("benchTwse")) or 0.0) if existing_weeklies else 0.0
+    if bench_start_twse <= 0 and twse_price and twse_price > 0:
+        bench_start_twse = float(twse_price)
+    twse_ret_pct = round(((float(twse_price) - bench_start_twse) / bench_start_twse) * 100.0, 2) if (twse_price and bench_start_twse > 0) else 0.0
+    alpha_twse_pct = round(total_return_pct - twse_ret_pct, 2)
+
+    eq_curve = [float(_safe_float(w.get("totalReturnPct")) or 0.0) for w in existing_weeklies] + [total_return_pct]
+    max_dd_pct = _calc_max_drawdown(eq_curve)
 
     iso_y, iso_w, _ = dt.datetime.now(TW_TZ).isocalendar()
     week_key = f"{iso_y}-W{iso_w:02d}"
@@ -1183,21 +1327,35 @@ def step_model_portfolio(
         "cashUnits": cash_units_final, "heldUnits": held_units_final,
         "realizedTotalPct": realized_total_pct, "unrealizedTotalPct": unrealized_total_pct,
         "totalReturnPct": total_return_pct, "winRatePct": win_rate_pct,
-        "closedTrades": len(sell_trades), "note": f"本週更新({run_date})",
+        "closedTrades": len(sell_trades),
+        "benchTwse": round(float(twse_price), 2) if twse_price else "",
+        "alphaTwsePct": alpha_twse_pct,
+        "profitFactor": profit_factor,
+        "maxDrawdownPct": max_dd_pct,
+        "avgMfePct": avg_mfe,
+        "avgMaePct": avg_mae,
+        "configVersion": cfg_ver,
+        "note": f"扣3折稅費{rt_cost_pct:.2f}% | 同期加權{twse_ret_pct:+.2f}%",
     }
     return {
         "alreadyRanToday": already_ran_today,
+        "cooldownActive": cooldown_active,
+        "unitPerPick": unit_per_pick,
         "nextHoldings": next_holdings,
         "newTrades": new_trades,
         "picks": picks,
         "redLines": red_lines,
         "yelLines": yel_lines,
         "grnCompact": grn_compact,
+        "deferredLines": deferred_lines,
         "stats": {
             "heldUnits": held_units_final, "cashUnits": cash_units_final,
             "realizedTotalPct": realized_total_pct, "unrealizedTotalPct": unrealized_total_pct,
             "totalReturnPct": total_return_pct, "winRatePct": win_rate_pct,
-            "closedTrades": len(sell_trades),
+            "closedTrades": len(sell_trades), "twseRetPct": twse_ret_pct,
+            "alphaTwsePct": alpha_twse_pct, "profitFactor": profit_factor,
+            "maxDrawdownPct": max_dd_pct, "avgMfePct": avg_mfe, "avgMaePct": avg_mae,
+            "rtCostPct": rt_cost_pct,
         },
         "weeklyRow": weekly_row,
     }
@@ -1245,12 +1403,14 @@ def build_model_message(
 
     # Today's auto picks (0-3)
     picks = sim["picks"]
+    cool_note = "｜⚠️連3敗降檔0.5成" if sim.get("cooldownActive") else ""
     if st["heldUnits"] >= CFG["modelPortfolio"]["maxHeldUnits"] and not picks:
         parts.append("🎯 今日操作：已達8成上限，留2成現金暫停新買")
     elif not picks:
         parts.append("🎯 今日操作：無達標A/S級標的，保留現金觀望")
     else:
-        lines = ["🎯 今日買進（各買1成・取區間中價記帳）"]
+        u_txt = f"{sim.get('unitPerPick', 1.0):g}成"
+        lines = [f"🎯 今日買進（各買{u_txt}・中價記帳{cool_note}）"]
         em = {"left": "💎", "rebound": "⚡", "right": "🚀"}
         for i, p in enumerate(picks, 1):
             s = p["stock"]
@@ -1263,9 +1423,11 @@ def build_model_message(
         parts.append("\n".join(lines))
 
     # Model holdings auto actions
-    r_l, y_l, g_l = sim["redLines"], sim["yelLines"], sim["grnCompact"]
-    if r_l or y_l or g_l:
+    r_l, y_l, g_l, d_l = sim["redLines"], sim["yelLines"], sim["grnCompact"], sim.get("deferredLines", [])
+    if r_l or y_l or g_l or d_l:
         hb = [f"🎒 模擬持股｜🔴{len(r_l)} 🟡{len(y_l)} 🟢{len(g_l)}"]
+        if d_l:
+            hb.append("🔒 跌停順延：\n" + "\n".join(d_l))
         if r_l:
             hb.append("🔴 紀律減碼／停損：\n" + "\n".join(r_l))
         if y_l:
@@ -1275,10 +1437,11 @@ def build_model_message(
         parts.append("\n".join(hb))
 
     if show_weekly:
+        pf_txt = "∞" if st["profitFactor"] >= 99 else f"{st['profitFactor']:.2f}"
         parts.append(
-            f"📈 每週結算（{sim['weeklyRow']['weekKey']}）\n"
-            f"   已實現 {st['realizedTotalPct']:+.2f}%｜未實現 {st['unrealizedTotalPct']:+.2f}%｜總報酬 {st['totalReturnPct']:+.2f}%\n"
-            f"   結案 {st['closedTrades']}筆｜勝率 {st['winRatePct']:.0f}%"
+            f"📈 週結算（{sim['weeklyRow']['weekKey']}｜扣3折稅費{st['rtCostPct']:.2f}%）\n"
+            f"   淨已實現 {st['realizedTotalPct']:+.2f}%｜未實現 {st['unrealizedTotalPct']:+.2f}%｜總淨報酬 {st['totalReturnPct']:+.2f}%\n"
+            f"   加權 {st['twseRetPct']:+.2f}% (Alpha {st['alphaTwsePct']:+.2f}%)｜賺賠比 {pf_txt}｜勝率 {st['winRatePct']:.0f}%｜MDD {st['maxDrawdownPct']:.1f}%"
         )
 
     parts.append(f"📊 {DASHBOARD_URL}")
@@ -1333,19 +1496,23 @@ def main() -> int:
     users: list[dict[str, Any]] = []
     model_holdings: list[dict[str, Any]] = []
     model_trades: list[dict[str, Any]] = []
+    weekly_reports: list[dict[str, Any]] = []
     has_model_schema = False
 
     if "--sample-multi" in sys.argv:
         users = [{"userId": "U_DEMO_A", "nickname": "阿信", "active": True, "notifyMode": "daily"}]
         has_model_schema = True
         model_holdings = [
-            {"symbol": "3189", "name": "景碩", "strategy": "right", "entryDate": "2026-12-01", "entryPrice": 370.0, "units": 1.0, "trimmed": False, "highSince": 420.0},
-            {"symbol": "2330", "name": "台積電", "strategy": "rebound", "entryDate": "2026-12-10", "entryPrice": 1900.0, "units": 1.0, "trimmed": False, "highSince": 2120.0},
-            {"symbol": "6532", "name": "瑞耘", "strategy": "left", "entryDate": "2026-11-20", "entryPrice": 62.0, "units": 1.0, "trimmed": False, "highSince": 66.0},
+            {"symbol": "3189", "name": "景碩", "strategy": "right", "entryDate": "2026-12-01", "entryPrice": 370.0, "units": 1.0, "trimmed": False, "highSince": 420.0, "lowSince": 350.0, "configVersion": "1.4.0"},
+            {"symbol": "2330", "name": "台積電", "strategy": "rebound", "entryDate": "2026-12-10", "entryPrice": 1900.0, "units": 1.0, "trimmed": False, "highSince": 2120.0, "lowSince": 1880.0, "configVersion": "1.4.0"},
+            {"symbol": "6532", "name": "瑞耘", "strategy": "left", "entryDate": "2026-11-20", "entryPrice": 62.0, "units": 1.0, "trimmed": False, "highSince": 76.0, "lowSince": 60.5, "configVersion": "1.4.0"},
         ]
         model_trades = [
-            {"date": "2026-12-05", "action": "賣一半", "symbol": "2376", "realizedPnlPct": 14.0, "realizedUnitPct": 7.0},
-            {"date": "2026-12-12", "action": "全出", "symbol": "3037", "realizedPnlPct": -6.0, "realizedUnitPct": -6.0},
+            {"date": "2026-12-05", "action": "賣一半", "symbol": "2376", "realizedPnlPct": 13.61, "realizedUnitPct": 6.81, "snapshotJson": '{"mfe":15.2,"mae":-1.1}'},
+            {"date": "2026-12-12", "action": "全出", "symbol": "3037", "realizedPnlPct": -6.39, "realizedUnitPct": -6.39, "snapshotJson": '{"mfe":2.4,"mae":-6.4}'},
+        ]
+        weekly_reports = [
+            {"weekKey": "2026-W51", "totalReturnPct": 0.42, "benchTwse": 37271.13},
         ]
     else:
         api_data = fetch_multi_user_data(api_url) if api_url else None
@@ -1354,7 +1521,8 @@ def main() -> int:
             has_model_schema = api_data["hasModelSchema"]
             model_holdings = api_data["modelHoldings"]
             model_trades = api_data["modelTrades"]
-            print(f"Loaded Sheets: {len(users)} user(s), modelSchema={has_model_schema}, modelHoldings={len(model_holdings)}, modelTrades={len(model_trades)}")
+            weekly_reports = api_data["weeklyReports"]
+            print(f"Loaded Sheets: {len(users)} user(s), modelSchema={has_model_schema}, modelHoldings={len(model_holdings)}, modelTrades={len(model_trades)}, weeklies={len(weekly_reports)}")
             if not users and default_uid:
                 users = [{"userId": default_uid, "nickname": "", "active": True, "notifyMode": "daily"}]
         else:
@@ -1439,12 +1607,23 @@ def main() -> int:
             if a["isRight"] or a["matchesJet"]:
                 right_all.append(a)
 
-    # Step autonomous 10-unit paper-trading portfolio
+    # Primary sector map for concentration guard (max 2 per sector)
+    group_by_symbol: dict[str, str] = {}
+    for g in groups:
+        g_name = str(g.get("name") or "")
+        for s in (g.get("symbols") or []):
+            if s not in group_by_symbol:
+                group_by_symbol[s] = g_name
+
+    # Step autonomous 10-unit paper-trading portfolio (v1.4: 3折 cost, MFE/MAE, Alpha, cooldown, sector cap)
     run_date = tw_today_str()
     is_friday = (now_tw.isoweekday() == 5)
     show_weekly = is_friday or force_weekly
     sim = step_model_portfolio(
-        run_date, regime_info, model_holdings, model_trades,
+        run_date, regime_info, model_holdings, model_trades, weekly_reports,
+        group_by_symbol,
+        twse_data["price"] if twse_data else None,
+        tpex_data["price"] if tpex_data else None,
         bundles, analyzed, left_clean, rebound_all, right_all,
     )
 
