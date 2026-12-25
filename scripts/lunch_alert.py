@@ -1413,7 +1413,7 @@ def step_model_portfolio(
             exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else round(units / 2.0, 2)
             unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
             yel_lines.append(
-                f"• {sym} {ev['name']} [{st_lbl}] 賣半 {sell_shares:,}股@${_fmt_price(exit_price)} 收{_fmt_wan(proceeds)} (淨{net_pnl:+.1f}%)"
+                f"• {sym} {ev['name']}｜賣一半｜${_fmt_price(t_low)}~${_fmt_price(t_high)}"
             )
             if not already_ran_today:
                 cash += proceeds
@@ -1446,8 +1446,9 @@ def step_model_portfolio(
             exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else units
             unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
             act_txt = "出一半" if exit_half else "全出"
+            sell_rng_txt = f"${_fmt_price(live)}" if live <= ev["defense"] else f"${_fmt_price(ev['defense'])}~${_fmt_price(live)}"
             red_lines.append(
-                f"• {sym} {ev['name']} [{st_lbl}] {act_txt} {sell_shares:,}股@${_fmt_price(live)} ({ev['label']} {ev['note']}｜淨{net_pnl:+.1f}%)"
+                f"• {sym} {ev['name']}｜{act_txt}｜{sell_rng_txt}（{ev['label']}）"
             )
             if not already_ran_today:
                 cash += proceeds
@@ -1759,57 +1760,38 @@ def build_model_message(
     show_weekly: bool = False,
 ) -> str:
     mmdd = dt.datetime.now(TW_TZ).strftime("%m/%d")
-    bench_txt = f" ({bench_label})" if bench_label else ""
     st = sim["stats"]
-    parts = [
-        f"🍱 午報 {mmdd}｜{regime_info['emoji']}{regime_info['label']}{bench_txt}\n"
-        f"💼 淨值{_fmt_wan(st['equity'])}({st['totalReturnPct']:+.2f}%)｜持{_fmt_wan(st['marketValue'])}({st['exposurePct']:.0f}%)｜現{_fmt_wan(st['cash'])}\n"
-        f"📏 水位上限{st['maxExposurePct']}%（可投{_fmt_wan(st['remDeployTwd'])}）"
-    ]
+    parts = [f"🍱 午報 {mmdd}｜{regime_info['emoji']}{regime_info['label']}"]
 
-    # Today's auto picks (0-3)
+    # Today's buy list (pure: who + price range only; internal TWD ledger stays in Google Sheets!)
     picks = sim["picks"]
-    cool_note = "｜⚠️連3敗降檔5%" if sim.get("cooldownActive") else ""
-    if st["remDeployTwd"] < st["minBuyTwd"] and not picks:
-        if st["exposurePct"] >= st["maxExposurePct"]:
-            parts.append(f"🎯 今日操作：持股{st['exposurePct']:.0f}%已達上限{st['maxExposurePct']}%，待賣出釋放資金再買")
-        else:
-            parts.append(f"🎯 今日操作：現金不足（{_fmt_wan(st['cash'])}），待賣出釋放資金再買")
-    elif not picks:
-        parts.append("🎯 今日操作：無達標A/S級標的，保留現金觀望")
+    if not picks:
+        parts.append("🎯 今日買進：無（觀望）")
     else:
-        lines = [f"🎯 今日買進（單筆約{_fmt_wan(st['targetPerPick'])}・中價扣費{cool_note}）"]
-        em = {"left": "💎", "rebound": "⚡", "right": "🚀"}
-        for i, p in enumerate(picks, 1):
+        size_lbl = "各0.5成" if sim.get("cooldownActive") else "各1成"
+        lines = [f"🎯 今日買進（{size_lbl}）"]
+        for p in picks:
             s = p["stock"]
             r = p["ranges"]
-            tag = "(破格)" if p["isOutlier"] else ""
-            lines.append(
-                f"{i}. {em[p['strategy']]} {s['symbol']} {s['name']}{tag}｜{p['shares']:,}股({_fmt_wan(p['amountTwd'])})\n"
-                f"   買${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}(中${_fmt_price(r['buyMid'])})｜賣半${_fmt_price(r['trimLow'])}~${_fmt_price(r['trimHigh'])}｜守${_fmt_price(r['stopPrice'])}"
-            )
+            tag = " (破格)" if p["isOutlier"] else ""
+            lines.append(f"• {s['symbol']} {s['name']}{tag}｜${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}")
         parts.append("\n".join(lines))
 
-    # Model holdings auto actions
-    r_l, y_l, g_l, d_l = sim["redLines"], sim["yelLines"], sim["grnCompact"], sim.get("deferredLines", [])
-    if r_l or y_l or g_l or d_l:
-        hb = [f"🎒 模擬持股｜🔴{len(r_l)} 🟡{len(y_l)} 🟢{len(g_l)}"]
-        if d_l:
-            hb.append("🔒 跌停順延：\n" + "\n".join(d_l))
-        if r_l:
-            hb.append("🔴 紀律減碼／停損：\n" + "\n".join(r_l))
-        if y_l:
-            hb.append("🟡 達標賣一半：\n" + "\n".join(y_l))
-        if g_l:
-            hb.append(f"🟢 續抱 {len(g_l)}檔：" + "、".join(g_l))
-        parts.append("\n".join(hb))
+    # Today's sell list (pure: who + sell half/all + price range)
+    r_l, y_l, d_l = sim["redLines"], sim["yelLines"], sim.get("deferredLines", [])
+    sells = r_l + y_l
+    if sells or d_l:
+        s_lines = ["📤 今日賣出"]
+        for dl in d_l:
+            s_lines.append(dl)
+        s_lines.extend(sells)
+        parts.append("\n".join(s_lines))
+    else:
+        parts.append("📤 今日賣出：無")
 
     if show_weekly:
-        pf_txt = "∞" if st["profitFactor"] >= 99 else f"{st['profitFactor']:.2f}"
         parts.append(
-            f"📈 週結算（{sim['weeklyRow']['weekKey']}｜扣3折稅費{st['rtCostPct']:.2f}%）\n"
-            f"   淨已實現 {st['realizedTotalPct']:+.2f}%｜未實現 {st['unrealizedTotalPct']:+.2f}%｜總淨報酬 {st['totalReturnPct']:+.2f}%\n"
-            f"   加權 {st['twseRetPct']:+.2f}% (Alpha {st['alphaTwsePct']:+.2f}%)｜賺賠比 {pf_txt}｜勝率 {st['winRatePct']:.0f}%｜MDD {st['maxDrawdownPct']:.1f}%"
+            f"📈 週結算：總報酬 {st['totalReturnPct']:+.2f}%｜Alpha {st['alphaTwsePct']:+.2f}%｜勝率 {st['winRatePct']:.0f}%"
         )
 
     parts.append(f"📊 {DASHBOARD_URL}")
