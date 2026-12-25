@@ -1446,7 +1446,9 @@ def step_model_portfolio(
             exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else units
             unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
             act_txt = "出一半" if exit_half else "全出"
-            sell_rng_txt = f"${_fmt_price(live)}" if live <= ev["defense"] else f"${_fmt_price(ev['defense'])}~${_fmt_price(live)}"
+            sell_low = round(live * 0.99, 2)
+            sell_high = round(live * 1.005, 2)
+            sell_rng_txt = f"${_fmt_price(sell_low)}~${_fmt_price(sell_high)}"
             red_lines.append(
                 f"• {sym} {ev['name']}｜{act_txt}｜{sell_rng_txt}（{ev['label']}）"
             )
