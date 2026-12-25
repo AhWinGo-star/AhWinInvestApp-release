@@ -818,9 +818,9 @@ def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | N
         hard = custom_stop or round(cost * er["hardStopMult"], 2)
         defense = max(hard, round(ma5, 2)) if trimmed else hard
         if live < hard:
-            level, label, note = "RED", "停損", f"破停損 ${hard}"
+            level, label, note = "RED", "停損", f"< ${hard}"
         elif trimmed and live < ma5:
-            level, label, note = "RED", "破5MA全清", f"破5MA ${ma5:.1f}"
+            level, label, note = "RED", "破5MA全清", f"${ma5:.1f}"
         elif hold_days >= er["maxHoldDays"] and pnl_pct < er["timeStopMinPnlPct"]:
             level, label, note = "RED", "時間停損", f"滿{hold_days}日未發動"
         elif not trimmed and (live >= ma20 * er["ma20TouchRatio"] or pnl_pct >= er["trimProfitPct"]):
@@ -833,11 +833,11 @@ def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | N
         trail10 = round(high_since * er["trailKeepMult"], 2)
         defense = max(init_stop, round(ma10, 2), trail10) if (trimmed or pnl_pct >= er["trailDrawdownPct"]) else max(init_stop, round(ma10, 2))
         if live < init_stop:
-            level, label, note = "RED", "停損", f"破硬停損 ${init_stop}"
+            level, label, note = "RED", "停損", f"< ${init_stop}"
         elif live < ma10:
-            level, label, note = "RED", "破10MA", f"破10MA ${ma10:.1f}"
+            level, label, note = "RED", "破10MA", f"${ma10:.1f}"
         elif high_since >= cost * er["trailActivateMult"] and dd_pct >= er["trailDrawdownPct"]:
-            level, label, note = "RED", "移動停利", f"自高點${high_since:.1f}回檔-{dd_pct:.1f}%"
+            level, label, note = "RED", "移動停利", f"高點${high_since:.1f}回檔-{dd_pct:.1f}%"
         elif not trimmed and pnl_pct >= er["trimProfitPct"]:
             level, label, note = "YELLOW", "減碼1/3", f"獲利+{pnl_pct:.1f}%鎖利"
         elif a and a["distMa20Pct"] >= er["overheatBias20Pct"] and a["changePct"] <= er["overheatDropPct"]:
@@ -851,13 +851,13 @@ def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | N
         eps_trap = a is not None and a["epsYoy"] is not None and a["epsYoy"] <= CFG["left"]["epsTrapYoyMax"]
         fund_break = bool(a and (eps_trap or (a["marginDrop"] and a["instDualDump"])))
         if live < hard:
-            level, label, note = "RED", "停損", f"破左側停損 ${hard}"
+            level, label, note = "RED", "停損", f"< ${hard}"
         elif fund_break:
             level, label, note = "RED", "基本面破功", "EPS轉衰或毛利跌+土洋同賣"
         elif b["pePr"] is not None and b["pePr"] >= el["peExitPr"]:
-            level, label, note = "RED", "PE昂貴全清", f"PE PR{b['pePr']}%"
+            level, label, note = "RED", "PE昂貴全清", f"PR{b['pePr']}%"
         elif trimmed and live < ma20:
-            level, label, note = "RED", "破20MA全清", f"破20MA ${ma20:.1f}"
+            level, label, note = "RED", "破20MA全清", f"${ma20:.1f}"
         elif not trimmed and ((b["pePr"] is not None and b["pePr"] >= el["peTrimPr"]) or pnl_pct >= el["trimProfitPct"]):
             level, label, note = "YELLOW", "減碼一半", f"PE PR{b['pePr']}%" if (b["pePr"] is not None and b["pePr"] >= el["peTrimPr"]) else f"獲利+{pnl_pct:.1f}%"
         else:
@@ -908,12 +908,12 @@ def build_user_message(
         if ev["level"] == "RED":
             red_lines.append(
                 f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左')}] "
-                f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt}) → {ev['label']}（{ev['note']}）"
+                f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt}) → {ev['label']} {ev['note']}"
             )
         elif ev["level"] == "YELLOW":
             yel_lines.append(
                 f"• {sym} {ev['name']} [{strat_tag.get(ev['strategy'], '左')}] "
-                f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt}) → {ev['label']}（{ev['note']}）"
+                f"${ev['livePrice']} ({ev['pnlPct']:+.1f}%{qty_txt}) → {ev['label']} {ev['note']}"
             )
         else:
             grn_compact.append(f"{ev['name']}({ev['pnlPct']:+.0f}%)")
