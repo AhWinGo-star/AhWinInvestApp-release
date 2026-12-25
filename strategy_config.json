@@ -1,5 +1,5 @@
 {
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "AhWinGo 單一策略參數真相來源 (Single Source of Truth) — 同時供網頁版 ahwingo-pro.html、雲端 lunch_alert.py 與 LINE 機器人同步使用",
   "intradayVolCurve": [
     [540, 0.00],
@@ -47,14 +47,14 @@
       "limitMovePct": 9.5
     },
     "buyRanges": {
-      "right": { "lowMult": 0.985, "highMult": 1.015 },
-      "rebound": { "lowMult": 0.980, "highMult": 1.005 },
-      "left": { "lowMult": 0.960, "highMult": 1.010 }
+      "right": { "lowMult": 0.992, "highMult": 1.008 },
+      "rebound": { "lowMult": 0.990, "highMult": 1.005 },
+      "left": { "lowMult": 0.985, "highMult": 1.005 }
     },
     "trimRanges": {
-      "right": { "lowPct": 12.0, "highPct": 15.0 },
-      "rebound": { "lowPct": 8.0, "highPct": 10.0 },
-      "left": { "lowPct": 18.0, "highPct": 22.0 }
+      "right": { "lowPct": 13.0, "highPct": 14.5 },
+      "rebound": { "lowPct": 8.5, "highPct": 10.0 },
+      "left": { "lowPct": 19.0, "highPct": 21.0 }
     }
   },
   "benchmarkSymbols": {
