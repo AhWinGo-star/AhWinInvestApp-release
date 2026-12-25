@@ -900,15 +900,18 @@ def fetch_multi_user_data(api_url: str) -> dict[str, Any] | None:
         "users": users,
         "holdings": holdings,
         "hasModelSchema": "modelHoldings" in data,
+        "portfolioState": data.get("portfolioState") if isinstance(data.get("portfolioState"), dict) else {},
         "modelHoldings": [m for m in (data.get("modelHoldings") or []) if isinstance(m, dict) and m.get("symbol") and _safe_float(m.get("entryPrice"))],
         "modelTrades": [t for t in (data.get("modelTrades") or []) if isinstance(t, dict) and t.get("symbol")],
         "weeklyReports": [w for w in (data.get("weeklyReports") or []) if isinstance(w, dict)],
     }
 
 
-def detect_market_regime(twse_closes: list[float]) -> dict[str, str]:
+def detect_market_regime(twse_closes: list[float]) -> dict[str, Any]:
+    mp = CFG["modelPortfolio"]
+    exp_map = mp.get("maxExposureByRegime") or {"right": 1.0, "rebound": 0.8, "left": 0.4}
     if not twse_closes or len(twse_closes) < 22:
-        return {"regime": "rebound", "label": "修正震盪盤", "emoji": "⚡", "desc": "資料不足預設保守反彈策略"}
+        return {"regime": "rebound", "label": "修正震盪盤", "emoji": "⚡", "maxExposure": float(exp_map["rebound"]), "desc": "資料不足預設防守反彈（上限8成）"}
     n = len(twse_closes)
 
     def ma(days: int, off: int = 0) -> float:
@@ -917,13 +920,14 @@ def detect_market_regime(twse_closes: list[float]) -> dict[str, str]:
 
     c = twse_closes[-1]
     ma20, ma20p = ma(20, 0), ma(20, 1)
-    if c >= ma20 and ma20 >= ma20p:
-        return {"regime": "right", "label": "多頭順風盤", "emoji": "🚀", "desc": "加權站穩20MA且上彎，主攻右側"}
-    if n >= 62:
-        ma60, ma60p = ma(60, 0), ma(60, 1)
-        if c < ma60 and ma60 < ma60p:
-            return {"regime": "left", "label": "深度錯殺盤", "emoji": "💎", "desc": "加權破季線且下彎，嚴選左側"}
-    return {"regime": "rebound", "label": "修正震盪盤", "emoji": "⚡", "desc": "加權震盪修正，主攻跌深反彈"}
+    has60 = n >= 62
+    ma60 = ma(60, 0) if has60 else 0.0
+    ma60p = ma(60, 1) if has60 else 0.0
+    if c >= ma20 and ma20 >= ma20p and (not has60 or c >= ma60):
+        return {"regime": "right", "label": "多頭順風盤", "emoji": "🚀", "maxExposure": float(exp_map["right"]), "desc": "加權站穩20MA/60MA，上限10成（最後2成限S級）"}
+    if has60 and c < ma60 and ma60 < ma60p:
+        return {"regime": "left", "label": "深度錯殺盤", "emoji": "💎", "maxExposure": float(exp_map["left"]), "desc": "加權破季線下彎，只留4成嚴選左側（6成現金）"}
+    return {"regime": "rebound", "label": "修正震盪盤", "emoji": "⚡", "maxExposure": float(exp_map["rebound"]), "desc": "加權震盪修正，上限8成主攻跌深反彈"}
 
 
 def calc_trade_ranges(strategy: str, live_price: float, ma5: float, ma20: float) -> dict[str, float]:
@@ -1095,9 +1099,14 @@ def _calc_max_drawdown(equity_series: list[float]) -> float:
     return round(max_dd, 2)
 
 
+def _fmt_wan(twd: float) -> str:
+    return f"{round(twd / 10000.0):,}萬"
+
+
 def step_model_portfolio(
     run_date: str,
-    regime_info: dict[str, str],
+    regime_info: dict[str, Any],
+    portfolio_state: dict[str, Any],
     existing_holdings: list[dict[str, Any]],
     existing_trades: list[dict[str, Any]],
     existing_weeklies: list[dict[str, Any]],
@@ -1111,27 +1120,44 @@ def step_model_portfolio(
     right_all: list[dict[str, Any]],
 ) -> dict[str, Any]:
     mp = CFG["modelPortfolio"]
-    cfg_ver = str(CFG.get("version", "1.4.0"))
-    max_units = float(mp["maxUnits"])
-    base_unit = float(mp["unitPerPick"])
-    max_held_units = float(mp["maxHeldUnits"])
+    cfg_ver = str(CFG.get("version", "1.5.0"))
+    init_cap = float(_safe_float(portfolio_state.get("initialCapital")) or mp.get("initialCapital", 20000000))
+    min_buy_pct = float(mp.get("minBuyEquityPct", 0.03))
+    max_exposure = float(regime_info.get("maxExposure", 0.80))
+    last2_thr = float(mp.get("lastTwoTenthsThreshold", 0.80))
+    last2_min_sc = int(mp.get("lastTwoTenthsMinScore", 80))
+
     fr = mp.get("friction") or {}
-    rt_cost_pct = float(fr.get("roundTripCostPct", 0.3855))  # 3折手續費雙邊 + 0.3% 證交稅
+    buy_fee_rate = float(fr.get("feeRate", 0.001425)) * float(fr.get("feeDiscount", 0.3))
+    sell_cost_rate = buy_fee_rate + float(fr.get("taxRate", 0.003))
+    rt_cost_pct = float(fr.get("roundTripCostPct", 0.3855))
     limit_move = float(fr.get("limitMovePct", 9.5))
     loss_pause_n = int(mp.get("consecutiveLossPause", 3))
     cooldown_mult = float(mp.get("cooldownUnitMult", 0.5))
     ts_now = dt.datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
-    # Losing-streak cooldown check across last N sell trades
+    # Initialize or load real TWD cash balance
+    if _safe_float(portfolio_state.get("cash")) is not None:
+        cash = float(portfolio_state["cash"])
+    else:
+        spent_existing = 0.0
+        for mh in existing_holdings:
+            cb = _safe_float(mh.get("costBasis"))
+            if cb and cb > 0:
+                spent_existing += cb
+            else:
+                spent_existing += init_cap * 0.10 * float(mh.get("units") or 1.0)
+        cash = max(0.0, init_cap - spent_existing)
+
+    # Losing-streak cooldown across last N sell trades
     prev_sells = [t for t in existing_trades if t.get("action") in ("賣一半", "出一半", "全出", "部分賣出", "出清")]
     recent_sells = prev_sells[-loss_pause_n:] if loss_pause_n > 0 else []
     cooldown_active = len(recent_sells) >= loss_pause_n and all(
         (float(_safe_float(t.get("realizedPnlPct")) or 0.0)) < 0 for t in recent_sells
     )
-    unit_per_pick = round(base_unit * cooldown_mult, 2) if cooldown_active else base_unit
 
-    # Skip mutating if already recorded for run_date (idempotency guard)
-    already_ran_today = any(str(t.get("date", "")).startswith(run_date) for t in existing_trades)
+    last_run_date = str(portfolio_state.get("lastRunDate") or "")
+    already_ran_today = (last_run_date == run_date) or any(str(t.get("date", "")).startswith(run_date) for t in existing_trades)
 
     next_holdings: list[dict[str, Any]] = []
     new_trades: list[dict[str, Any]] = []
@@ -1141,16 +1167,31 @@ def step_model_portfolio(
     deferred_lines: list[str] = []
     strat_tag = {"left": "左", "rebound": "彈", "right": "右"}
 
+    def _hydrate_shares_cost(mh: dict[str, Any]) -> tuple[int, float]:
+        ep = float(mh["entryPrice"])
+        u = float(mh.get("units") or 1.0)
+        sh = int(_safe_float(mh.get("shares")) or 0)
+        cb = float(_safe_float(mh.get("costBasis")) or 0.0)
+        if sh <= 0 and ep > 0:
+            sh = int(math.floor((init_cap * 0.10 * u) / (ep * (1.0 + buy_fee_rate))))
+        if cb <= 0 and sh > 0 and ep > 0:
+            cb = round(sh * ep * (1.0 + buy_fee_rate))
+        return max(0, sh), max(0.0, cb)
+
+    # 1. Process SELLS / TRIMS first so freed cash is available for today's buys (T+2 offset)
     for mh in existing_holdings:
         sym = str(mh["symbol"]).upper()
         strat = str(mh.get("strategy") or "left")
         entry_price = float(mh["entryPrice"])
         units = float(mh.get("units") or 1.0)
+        shares, cost_basis = _hydrate_shares_cost(mh)
         trimmed = bool(mh.get("trimmed", False))
         entry_date = str(mh.get("entryDate") or run_date)
         b = bundles.get(sym)
         if not b:
-            next_holdings.append(mh)
+            mh_keep = dict(mh)
+            mh_keep.update({"shares": shares, "costBasis": round(cost_basis)})
+            next_holdings.append(mh_keep)
             grn_compact.append(f"{mh.get('name', sym)}(暫無報價)")
             continue
         h_eval_in = {
@@ -1167,11 +1208,10 @@ def step_model_portfolio(
         st_lbl = strat_tag.get(strat, "左")
         exit_snap = json.dumps({"v": cfg_ver, "mfe": mfe_pct, "mae": mae_pct, "regime": regime_info["regime"]}, ensure_ascii=False, separators=(",", ":"))
 
-        # Limit-down lock guard: cannot realistically fill stop-loss if locked at <= -9.5%
         if ev["level"] == "RED" and chg_pct <= -limit_move:
             deferred_lines.append(f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} ({chg_pct:+.1f}%) 跌停鎖死順延明日")
             mh2 = dict(mh)
-            mh2.update({"highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
+            mh2.update({"shares": shares, "costBasis": round(cost_basis), "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
             next_holdings.append(mh2)
             continue
 
@@ -1180,49 +1220,68 @@ def step_model_portfolio(
             t_low = round(entry_price * (1.0 + tr["lowPct"] / 100.0), 2)
             t_high = round(entry_price * (1.0 + tr["highPct"] / 100.0), 2)
             exit_price = round(live if live > t_high else ((t_low + t_high) / 2.0 if live >= t_low else live), 2)
-            exit_units = round(units / 2.0, 2)
-            remain_units = round(units - exit_units, 2)
-            gross_pnl = ((exit_price - entry_price) / entry_price) * 100.0
-            net_pnl = round(gross_pnl - rt_cost_pct, 2)
-            unit_pnl = round(net_pnl * exit_units, 2)
+            sell_shares = max(1, shares // 2) if shares > 1 else shares
+            rem_shares = shares - sell_shares
+            proceeds = round(sell_shares * exit_price * (1.0 - sell_cost_rate))
+            alloc_cost = round(cost_basis * (sell_shares / shares)) if shares > 0 else 0.0
+            realized_twd = round(proceeds - alloc_cost)
+            net_pnl = round(((proceeds - alloc_cost) / alloc_cost) * 100.0, 2) if alloc_cost > 0 else 0.0
+            exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else round(units / 2.0, 2)
+            unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
             yel_lines.append(
-                f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} → 賣半 ${_fmt_price(exit_price)} (淨{net_pnl:+.1f}%)"
+                f"• {sym} {ev['name']} [{st_lbl}] 賣半 {sell_shares:,}股@${_fmt_price(exit_price)} 收{_fmt_wan(proceeds)} (淨{net_pnl:+.1f}%)"
             )
             if not already_ran_today:
+                cash += proceeds
                 new_trades.append({
                     "timestamp": ts_now, "date": run_date, "action": "賣一半", "symbol": sym,
                     "name": ev["name"], "strategy": strat, "price": exit_price, "units": exit_units,
+                    "shares": sell_shares, "amountTwd": proceeds, "realizedTwd": realized_twd,
                     "entryPrice": entry_price, "realizedPnlPct": net_pnl, "realizedUnitPct": unit_pnl,
-                    "note": f"停利區${_fmt_price(t_low)}~${_fmt_price(t_high)} 扣稅費{rt_cost_pct:.2f}%",
+                    "note": f"停利區${_fmt_price(t_low)}~${_fmt_price(t_high)} 扣3折稅費",
                     "configVersion": str(mh.get("configVersion") or cfg_ver), "snapshotJson": exit_snap,
                 })
-                mh2 = dict(mh)
-                mh2.update({"units": remain_units, "trimmed": True, "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
-                next_holdings.append(mh2)
+                if rem_shares > 0:
+                    mh2 = dict(mh)
+                    mh2.update({
+                        "shares": rem_shares, "costBasis": round(cost_basis - alloc_cost),
+                        "units": round(units - exit_units, 2), "trimmed": True,
+                        "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now,
+                    })
+                    next_holdings.append(mh2)
             else:
                 next_holdings.append(mh)
         elif ev["level"] == "RED":
-            exit_half = (strat == "right" and ev["label"] == "破10MA" and not trimmed and units > 0.5)
-            exit_units = round(units / 2.0, 2) if exit_half else units
-            remain_units = round(units - exit_units, 2)
-            gross_pnl = ((live - entry_price) / entry_price) * 100.0
-            net_pnl = round(gross_pnl - rt_cost_pct, 2)
-            unit_pnl = round(net_pnl * exit_units, 2)
+            exit_half = (strat == "right" and ev["label"] == "破10MA" and not trimmed and shares > 1)
+            sell_shares = max(1, shares // 2) if exit_half else shares
+            rem_shares = shares - sell_shares
+            proceeds = round(sell_shares * live * (1.0 - sell_cost_rate))
+            alloc_cost = round(cost_basis * (sell_shares / shares)) if shares > 0 else 0.0
+            realized_twd = round(proceeds - alloc_cost)
+            net_pnl = round(((proceeds - alloc_cost) / alloc_cost) * 100.0, 2) if alloc_cost > 0 else 0.0
+            exit_units = round(units * (sell_shares / shares), 2) if shares > 0 else units
+            unit_pnl = round((realized_twd / init_cap) * 100.0 * float(mp["maxUnits"]), 2)
             act_txt = "出一半" if exit_half else "全出"
             red_lines.append(
-                f"• {sym} {ev['name']} [{st_lbl}] ${_fmt_price(live)} → {act_txt} {ev['label']} {ev['note']} (淨{net_pnl:+.1f}%)"
+                f"• {sym} {ev['name']} [{st_lbl}] {act_txt} {sell_shares:,}股@${_fmt_price(live)} ({ev['label']} {ev['note']}｜淨{net_pnl:+.1f}%)"
             )
             if not already_ran_today:
+                cash += proceeds
                 new_trades.append({
                     "timestamp": ts_now, "date": run_date, "action": act_txt, "symbol": sym,
                     "name": ev["name"], "strategy": strat, "price": live, "units": exit_units,
+                    "shares": sell_shares, "amountTwd": proceeds, "realizedTwd": realized_twd,
                     "entryPrice": entry_price, "realizedPnlPct": net_pnl, "realizedUnitPct": unit_pnl,
-                    "note": f"{ev['label']} {ev['note']} 扣稅費{rt_cost_pct:.2f}%".strip(),
+                    "note": f"{ev['label']} {ev['note']} 扣3折稅費".strip(),
                     "configVersion": str(mh.get("configVersion") or cfg_ver), "snapshotJson": exit_snap,
                 })
-                if exit_half and remain_units > 0:
+                if exit_half and rem_shares > 0:
                     mh2 = dict(mh)
-                    mh2.update({"units": remain_units, "trimmed": True, "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
+                    mh2.update({
+                        "shares": rem_shares, "costBasis": round(cost_basis - alloc_cost),
+                        "units": round(units - exit_units, 2), "trimmed": True,
+                        "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now,
+                    })
                     next_holdings.append(mh2)
             else:
                 next_holdings.append(mh)
@@ -1230,57 +1289,111 @@ def step_model_portfolio(
             net_unr = ev["pnlPct"] - rt_cost_pct
             grn_compact.append(f"{ev['name']}({net_unr:+.0f}%)")
             mh2 = dict(mh)
-            mh2.update({"highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
+            mh2.update({"shares": shares, "costBasis": round(cost_basis), "highSince": round(high_since, 2), "lowSince": round(low_since, 2), "updatedAt": ts_now})
             next_holdings.append(mh2)
 
-    # Sector counts of currently held positions
+    # 2. Mark-to-market equity & dynamic budget check
+    held_mv_after_exits = sum(
+        int(_safe_float(mh.get("shares")) or 0) * float(bundles[str(mh["symbol"]).upper()]["livePrice"])
+        for mh in next_holdings if str(mh["symbol"]).upper() in bundles
+    )
+    equity_mid = cash + held_mv_after_exits
+    max_allowed_mv = equity_mid * max_exposure
+    budget_avail = max(0.0, min(cash, max_allowed_mv - held_mv_after_exits))
+    min_buy_twd = equity_mid * min_buy_pct
+    target_per_pick = equity_mid * (0.05 if cooldown_active else 0.10)
+
     sector_counts: dict[str, int] = {}
     for mh in next_holdings:
         g = group_by_symbol.get(str(mh["symbol"]).upper(), "")
         if g:
             sector_counts[g] = sector_counts.get(g, 0) + 1
 
-    held_units_after_exits = round(sum(float(x.get("units") or 0) for x in next_holdings), 2)
-    available_slots = int(max(0, math.floor((max_held_units - held_units_after_exits) / unit_per_pick + 1e-9)))
     held_syms = {str(x["symbol"]).upper() for x in next_holdings}
-    picks = select_daily_model_picks(
+    max_slots = int(mp["maxPicksPerDay"]) if budget_avail >= min_buy_twd else 0
+    cand_picks = select_daily_model_picks(
         regime_info["regime"], left_clean, rebound_all, right_all,
-        held_syms, available_slots, sector_counts, group_by_symbol,
+        held_syms, max_slots, sector_counts, group_by_symbol,
     )
 
-    if not already_ran_today:
-        for p in picks:
+    picks: list[dict[str, Any]] = []
+    remaining_budget = budget_avail
+    running_mv = held_mv_after_exits
+    for p in cand_picks:
+        if remaining_budget < min_buy_twd:
+            break
+        # Final 20% in bull market (80% -> 100%) reserved strictly for S-tier (>=80) picks!
+        projected_exp = (running_mv + min(target_per_pick, remaining_budget)) / equity_mid if equity_mid > 0 else 1.0
+        if projected_exp > last2_thr + 1e-6 and p["score"] < last2_min_sc:
+            continue
+        r = p["ranges"]
+        alloc = min(target_per_pick, remaining_budget)
+        buy_shares = int(math.floor(alloc / (r["buyMid"] * (1.0 + buy_fee_rate))))
+        if buy_shares <= 0:
+            continue
+        actual_cost = round(buy_shares * r["buyMid"] * (1.0 + buy_fee_rate))
+        if actual_cost > cash + 1:
+            continue
+        p_copy = dict(p)
+        p_copy["shares"] = buy_shares
+        p_copy["amountTwd"] = actual_cost
+        picks.append(p_copy)
+        remaining_budget -= actual_cost
+        running_mv += buy_shares * float(p["stock"]["livePrice"])
+
+        if not already_ran_today:
             s = p["stock"]
-            r = p["ranges"]
             g_name = group_by_symbol.get(s["symbol"], "")
             rs_clean = "·".join(_clean_reason(x) for x in s[{"left": "leftEval", "rebound": "reboundEval", "right": "rightEval"}[p["strategy"]]]["reasons"][:3])
             snap_json = _build_entry_snapshot(s, p["strategy"], regime_info, p["score"], p["tier"], p["isOutlier"], g_name)
+            cash -= actual_cost
             next_holdings.append({
                 "symbol": s["symbol"], "name": s["name"], "strategy": p["strategy"],
-                "entryDate": run_date, "entryPrice": r["buyMid"], "units": unit_per_pick,
+                "entryDate": run_date, "entryPrice": r["buyMid"],
+                "units": round(actual_cost / (equity_mid * 0.10), 2) if equity_mid > 0 else 1.0,
+                "shares": buy_shares, "costBasis": actual_cost,
                 "trimmed": False, "highSince": r["buyMid"], "lowSince": r["buyMid"],
                 "customStop": "", "reason": rs_clean, "configVersion": cfg_ver, "updatedAt": ts_now,
             })
             new_trades.append({
                 "timestamp": ts_now, "date": run_date, "action": "買進", "symbol": s["symbol"],
-                "name": s["name"], "strategy": p["strategy"], "price": r["buyMid"], "units": unit_per_pick,
+                "name": s["name"], "strategy": p["strategy"], "price": r["buyMid"],
+                "units": round(actual_cost / (equity_mid * 0.10), 2) if equity_mid > 0 else 1.0,
+                "shares": buy_shares, "amountTwd": actual_cost, "realizedTwd": "",
                 "entryPrice": r["buyMid"], "realizedPnlPct": "", "realizedUnitPct": "",
-                "note": f"區間${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}{' (破格)' if p['isOutlier'] else ''}{' (降檔)' if cooldown_active else ''}",
+                "note": f"區間${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])} {buy_shares:,}股{' (破格)' if p['isOutlier'] else ''}{' (降檔)' if cooldown_active else ''}",
                 "configVersion": cfg_ver, "snapshotJson": snap_json,
             })
 
-    # Cumulative 10-unit NET performance (after 3折 fees + 0.3% tax)
+    # 3. Final true TWD mark-to-market & performance stats
     all_trades = list(existing_trades) + list(new_trades)
     sell_trades = [t for t in all_trades if t.get("action") in ("賣一半", "出一半", "全出", "部分賣出", "出清")]
-    realized_unit_sum = sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades)
-    realized_total_pct = round(realized_unit_sum / max_units, 2)
+    realized_twd_sum = sum(float(_safe_float(t.get("realizedTwd")) or 0.0) for t in sell_trades)
     wins = sum(1 for t in sell_trades if (float(_safe_float(t.get("realizedPnlPct")) or 0.0)) > 0)
     win_rate_pct = round((wins / len(sell_trades)) * 100.0, 1) if sell_trades else 0.0
-    gross_win = sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedUnitPct")) or 0.0)) > 0)
-    gross_loss = abs(sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedUnitPct")) or 0.0)) < 0))
-    profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.9 if gross_win > 0 else 0.0)
+    gross_win_twd = sum(float(_safe_float(t.get("realizedTwd")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedTwd")) or 0.0)) > 0)
+    gross_loss_twd = abs(sum(float(_safe_float(t.get("realizedTwd")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedTwd")) or 0.0)) < 0))
+    if gross_loss_twd > 0 or gross_win_twd > 0:
+        profit_factor = round(gross_win_twd / gross_loss_twd, 2) if gross_loss_twd > 0 else 99.9
+    else:
+        gw_u = sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedUnitPct")) or 0.0)) > 0)
+        gl_u = abs(sum(float(_safe_float(t.get("realizedUnitPct")) or 0.0) for t in sell_trades if (float(_safe_float(t.get("realizedUnitPct")) or 0.0)) < 0))
+        profit_factor = round(gw_u / gl_u, 2) if gl_u > 0 else (99.9 if gw_u > 0 else 0.0)
 
-    # Average MFE / MAE from recorded exit snapshots
+    final_mv = sum(
+        int(_safe_float(mh.get("shares")) or 0) * float(bundles[str(mh["symbol"]).upper()]["livePrice"])
+        for mh in next_holdings if str(mh["symbol"]).upper() in bundles
+    )
+    final_equity = round(cash + final_mv)
+    exposure_pct = round((final_mv / final_equity) * 100.0, 1) if final_equity > 0 else 0.0
+    total_return_pct = round(((final_equity - init_cap) / init_cap) * 100.0, 2) if init_cap > 0 else 0.0
+    realized_total_pct = round((realized_twd_sum / init_cap) * 100.0, 2) if init_cap > 0 else 0.0
+    unrealized_total_pct = round(total_return_pct - realized_total_pct, 2)
+
+    peak_equity = max(float(_safe_float(portfolio_state.get("peakEquity")) or init_cap), init_cap, float(final_equity))
+    max_dd_pct = round(((final_equity - peak_equity) / peak_equity) * 100.0, 2) if peak_equity > 0 else 0.0
+    rem_deploy_twd = round(max(0.0, min(cash, final_equity * max_exposure - final_mv)))
+
     mfe_list, mae_list = [], []
     for t in sell_trades:
         sj = t.get("snapshotJson")
@@ -1296,35 +1409,20 @@ def step_model_portfolio(
     avg_mfe = round(sum(mfe_list) / len(mfe_list), 2) if mfe_list else 0.0
     avg_mae = round(sum(mae_list) / len(mae_list), 2) if mae_list else 0.0
 
-    unrealized_unit_sum = 0.0
-    for mh in next_holdings:
-        sym = str(mh["symbol"]).upper()
-        ep = float(mh["entryPrice"])
-        u = float(mh.get("units") or 0)
-        b = bundles.get(sym)
-        if b and ep > 0 and u > 0:
-            net_unr = (((float(b["livePrice"]) - ep) / ep) * 100.0) - rt_cost_pct
-            unrealized_unit_sum += net_unr * u
-    unrealized_total_pct = round(unrealized_unit_sum / max_units, 2)
-    total_return_pct = round(realized_total_pct + unrealized_total_pct, 2)
-    held_units_final = round(sum(float(x.get("units") or 0) for x in next_holdings), 2)
-    cash_units_final = round(max(0.0, max_units - held_units_final), 2)
-
-    # Benchmark Alpha vs start of WeeklyReport history
-    bench_start_twse = float(_safe_float(existing_weeklies[0].get("benchTwse")) or 0.0) if existing_weeklies else 0.0
+    bench_start_twse = float(_safe_float(portfolio_state.get("benchStartTwse")) or 0.0)
+    if bench_start_twse <= 0 and existing_weeklies:
+        bench_start_twse = float(_safe_float(existing_weeklies[0].get("benchTwse")) or 0.0)
     if bench_start_twse <= 0 and twse_price and twse_price > 0:
         bench_start_twse = float(twse_price)
     twse_ret_pct = round(((float(twse_price) - bench_start_twse) / bench_start_twse) * 100.0, 2) if (twse_price and bench_start_twse > 0) else 0.0
     alpha_twse_pct = round(total_return_pct - twse_ret_pct, 2)
 
-    eq_curve = [float(_safe_float(w.get("totalReturnPct")) or 0.0) for w in existing_weeklies] + [total_return_pct]
-    max_dd_pct = _calc_max_drawdown(eq_curve)
-
     iso_y, iso_w, _ = dt.datetime.now(TW_TZ).isocalendar()
     week_key = f"{iso_y}-W{iso_w:02d}"
     weekly_row = {
         "weekKey": week_key, "date": run_date, "regime": regime_info["label"],
-        "cashUnits": cash_units_final, "heldUnits": held_units_final,
+        "cashUnits": round((cash / final_equity) * 10.0, 1) if final_equity > 0 else 10.0,
+        "heldUnits": round((final_mv / final_equity) * 10.0, 1) if final_equity > 0 else 0.0,
         "realizedTotalPct": realized_total_pct, "unrealizedTotalPct": unrealized_total_pct,
         "totalReturnPct": total_return_pct, "winRatePct": win_rate_pct,
         "closedTrades": len(sell_trades),
@@ -1335,12 +1433,19 @@ def step_model_portfolio(
         "avgMfePct": avg_mfe,
         "avgMaePct": avg_mae,
         "configVersion": cfg_ver,
-        "note": f"扣3折稅費{rt_cost_pct:.2f}% | 同期加權{twse_ret_pct:+.2f}%",
+        "note": f"淨值{_fmt_wan(final_equity)} 現金{_fmt_wan(cash)} | 同期加權{twse_ret_pct:+.2f}%",
+    }
+    next_state = {
+        "initialCapital": round(init_cap),
+        "cash": round(cash),
+        "peakEquity": round(peak_equity),
+        "benchStartTwse": round(bench_start_twse, 2) if bench_start_twse > 0 else 0,
+        "lastRunDate": run_date,
     }
     return {
         "alreadyRanToday": already_ran_today,
         "cooldownActive": cooldown_active,
-        "unitPerPick": unit_per_pick,
+        "nextState": next_state,
         "nextHoldings": next_holdings,
         "newTrades": new_trades,
         "picks": picks,
@@ -1349,7 +1454,10 @@ def step_model_portfolio(
         "grnCompact": grn_compact,
         "deferredLines": deferred_lines,
         "stats": {
-            "heldUnits": held_units_final, "cashUnits": cash_units_final,
+            "initialCapital": round(init_cap), "equity": final_equity, "cash": round(cash),
+            "marketValue": round(final_mv), "exposurePct": exposure_pct,
+            "maxExposurePct": round(max_exposure * 100), "remDeployTwd": rem_deploy_twd,
+            "targetPerPick": round(target_per_pick), "minBuyTwd": round(min_buy_twd),
             "realizedTotalPct": realized_total_pct, "unrealizedTotalPct": unrealized_total_pct,
             "totalReturnPct": total_return_pct, "winRatePct": win_rate_pct,
             "closedTrades": len(sell_trades), "twseRetPct": twse_ret_pct,
@@ -1398,26 +1506,29 @@ def build_model_message(
     st = sim["stats"]
     parts = [
         f"🍱 午報 {mmdd}｜{regime_info['emoji']}{regime_info['label']}{bench_txt}\n"
-        f"💼 10成帳本：持{st['heldUnits']:.1f}成 / 現{st['cashUnits']:.1f}成"
+        f"💼 淨值{_fmt_wan(st['equity'])}({st['totalReturnPct']:+.2f}%)｜持{_fmt_wan(st['marketValue'])}({st['exposurePct']:.0f}%)｜現{_fmt_wan(st['cash'])}\n"
+        f"📏 水位上限{st['maxExposurePct']}%（可投{_fmt_wan(st['remDeployTwd'])}）"
     ]
 
     # Today's auto picks (0-3)
     picks = sim["picks"]
-    cool_note = "｜⚠️連3敗降檔0.5成" if sim.get("cooldownActive") else ""
-    if st["heldUnits"] >= CFG["modelPortfolio"]["maxHeldUnits"] and not picks:
-        parts.append("🎯 今日操作：已達8成上限，留2成現金暫停新買")
+    cool_note = "｜⚠️連3敗降檔5%" if sim.get("cooldownActive") else ""
+    if st["remDeployTwd"] < st["minBuyTwd"] and not picks:
+        if st["exposurePct"] >= st["maxExposurePct"]:
+            parts.append(f"🎯 今日操作：持股{st['exposurePct']:.0f}%已達上限{st['maxExposurePct']}%，待賣出釋放資金再買")
+        else:
+            parts.append(f"🎯 今日操作：現金不足（{_fmt_wan(st['cash'])}），待賣出釋放資金再買")
     elif not picks:
         parts.append("🎯 今日操作：無達標A/S級標的，保留現金觀望")
     else:
-        u_txt = f"{sim.get('unitPerPick', 1.0):g}成"
-        lines = [f"🎯 今日買進（各買{u_txt}・中價記帳{cool_note}）"]
+        lines = [f"🎯 今日買進（單筆約{_fmt_wan(st['targetPerPick'])}・中價扣費{cool_note}）"]
         em = {"left": "💎", "rebound": "⚡", "right": "🚀"}
         for i, p in enumerate(picks, 1):
             s = p["stock"]
             r = p["ranges"]
             tag = "(破格)" if p["isOutlier"] else ""
             lines.append(
-                f"{i}. {em[p['strategy']]} {s['symbol']} {s['name']}{tag}\n"
+                f"{i}. {em[p['strategy']]} {s['symbol']} {s['name']}{tag}｜{p['shares']:,}股({_fmt_wan(p['amountTwd'])})\n"
                 f"   買${_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}(中${_fmt_price(r['buyMid'])})｜賣半${_fmt_price(r['trimLow'])}~${_fmt_price(r['trimHigh'])}｜守${_fmt_price(r['stopPrice'])}"
             )
         parts.append("\n".join(lines))
@@ -1494,6 +1605,7 @@ def main() -> int:
     api_url = os.environ.get("HOLDINGS_API_URL", "").strip()
     default_uid = os.environ.get("LINE_USER_ID", "").strip()
     users: list[dict[str, Any]] = []
+    portfolio_state: dict[str, Any] = {}
     model_holdings: list[dict[str, Any]] = []
     model_trades: list[dict[str, Any]] = []
     weekly_reports: list[dict[str, Any]] = []
@@ -1502,14 +1614,15 @@ def main() -> int:
     if "--sample-multi" in sys.argv:
         users = [{"userId": "U_DEMO_A", "nickname": "阿信", "active": True, "notifyMode": "daily"}]
         has_model_schema = True
+        portfolio_state = {"initialCapital": 20000000, "cash": 14100000, "peakEquity": 20400000, "benchStartTwse": 37271.13}
         model_holdings = [
-            {"symbol": "3189", "name": "景碩", "strategy": "right", "entryDate": "2026-12-01", "entryPrice": 370.0, "units": 1.0, "trimmed": False, "highSince": 420.0, "lowSince": 350.0, "configVersion": "1.4.0"},
-            {"symbol": "2330", "name": "台積電", "strategy": "rebound", "entryDate": "2026-12-10", "entryPrice": 1900.0, "units": 1.0, "trimmed": False, "highSince": 2120.0, "lowSince": 1880.0, "configVersion": "1.4.0"},
-            {"symbol": "6532", "name": "瑞耘", "strategy": "left", "entryDate": "2026-11-20", "entryPrice": 62.0, "units": 1.0, "trimmed": False, "highSince": 76.0, "lowSince": 60.5, "configVersion": "1.4.0"},
+            {"symbol": "3189", "name": "景碩", "strategy": "right", "entryDate": "2026-12-01", "entryPrice": 370.0, "units": 1.0, "shares": 5400, "costBasis": 1998854, "trimmed": False, "highSince": 420.0, "lowSince": 350.0, "configVersion": "1.5.0"},
+            {"symbol": "2330", "name": "台積電", "strategy": "rebound", "entryDate": "2026-12-10", "entryPrice": 1900.0, "units": 1.0, "shares": 1052, "costBasis": 1999655, "trimmed": False, "highSince": 2120.0, "lowSince": 1880.0, "configVersion": "1.5.0"},
+            {"symbol": "6532", "name": "瑞耘", "strategy": "left", "entryDate": "2026-11-20", "entryPrice": 62.0, "units": 1.0, "shares": 32244, "costBasis": 1999983, "trimmed": False, "highSince": 76.0, "lowSince": 60.5, "configVersion": "1.5.0"},
         ]
         model_trades = [
-            {"date": "2026-12-05", "action": "賣一半", "symbol": "2376", "realizedPnlPct": 13.61, "realizedUnitPct": 6.81, "snapshotJson": '{"mfe":15.2,"mae":-1.1}'},
-            {"date": "2026-12-12", "action": "全出", "symbol": "3037", "realizedPnlPct": -6.39, "realizedUnitPct": -6.39, "snapshotJson": '{"mfe":2.4,"mae":-6.4}'},
+            {"date": "2026-12-05", "action": "賣一半", "symbol": "2376", "realizedPnlPct": 13.61, "realizedUnitPct": 6.81, "realizedTwd": 136100, "snapshotJson": '{"mfe":15.2,"mae":-1.1}'},
+            {"date": "2026-12-12", "action": "全出", "symbol": "3037", "realizedPnlPct": -6.39, "realizedUnitPct": -6.39, "realizedTwd": -127800, "snapshotJson": '{"mfe":2.4,"mae":-6.4}'},
         ]
         weekly_reports = [
             {"weekKey": "2026-W51", "totalReturnPct": 0.42, "benchTwse": 37271.13},
@@ -1519,10 +1632,11 @@ def main() -> int:
         if api_data is not None:
             users = [u for u in api_data["users"] if u.get("active", True)]
             has_model_schema = api_data["hasModelSchema"]
+            portfolio_state = api_data["portfolioState"]
             model_holdings = api_data["modelHoldings"]
             model_trades = api_data["modelTrades"]
             weekly_reports = api_data["weeklyReports"]
-            print(f"Loaded Sheets: {len(users)} user(s), modelSchema={has_model_schema}, modelHoldings={len(model_holdings)}, modelTrades={len(model_trades)}, weeklies={len(weekly_reports)}")
+            print(f"Loaded Sheets: {len(users)} user(s), modelSchema={has_model_schema}, cash={portfolio_state.get('cash')}, modelHoldings={len(model_holdings)}, modelTrades={len(model_trades)}")
             if not users and default_uid:
                 users = [{"userId": default_uid, "nickname": "", "active": True, "notifyMode": "daily"}]
         else:
@@ -1615,12 +1729,12 @@ def main() -> int:
             if s not in group_by_symbol:
                 group_by_symbol[s] = g_name
 
-    # Step autonomous 10-unit paper-trading portfolio (v1.4: 3折 cost, MFE/MAE, Alpha, cooldown, sector cap)
+    # Step autonomous real-capital (2,000萬) portfolio ledger (v1.5)
     run_date = tw_today_str()
     is_friday = (now_tw.isoweekday() == 5)
     show_weekly = is_friday or force_weekly
     sim = step_model_portfolio(
-        run_date, regime_info, model_holdings, model_trades, weekly_reports,
+        run_date, regime_info, portfolio_state, model_holdings, model_trades, weekly_reports,
         group_by_symbol,
         twse_data["price"] if twse_data else None,
         tpex_data["price"] if tpex_data else None,
@@ -1629,11 +1743,12 @@ def main() -> int:
 
     msg = build_model_message(regime_info, bench_label, sim, show_weekly=show_weekly)
 
-    # Sync updated model holdings/trades/weekly report back to Google Sheets (only when live & schema ready)
+    # Sync updated portfolio state/holdings/trades/weekly report back to Google Sheets
     if not dry_run and api_url:
         if has_model_schema:
             sync_model_to_sheets(api_url, {
                 "runDate": run_date,
+                "portfolioState": sim["nextState"],
                 "modelHoldings": sim["nextHoldings"],
                 "newTrades": sim["newTrades"],
                 "weeklyReport": sim["weeklyRow"] if show_weekly else None,
@@ -1665,7 +1780,7 @@ def main() -> int:
                 print(f"Error pushing to {nick or uid[:6]}: {exc}", file=sys.stderr)
                 failed_cnt += 1
 
-    print(f"Done. sent={sent_cnt}, failed={failed_cnt}, newTrades={len(sim['newTrades'])}, heldUnits={sim['stats']['heldUnits']}")
+    print(f"Done. sent={sent_cnt}, failed={failed_cnt}, newTrades={len(sim['newTrades'])}, equity={sim['stats']['equity']}, cash={sim['stats']['cash']}")
     return 0 if (failed_cnt == 0 or sent_cnt > 0) else 1
 
 
