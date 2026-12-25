@@ -10,12 +10,14 @@ import base64
 import concurrent.futures
 import datetime as dt
 import hashlib
+import http.cookiejar
 import json
 import math
 import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -1757,17 +1759,111 @@ def sync_model_to_sheets(api_url: str, sync_payload: dict[str, Any]) -> bool:
         return False
 
 
+def fetch_forward_pe_map(targets: list[tuple[str, str, float]]) -> dict[str, dict[str, Any]]:
+    """Fetch real institutional consensus Forward PE from Yahoo Finance (cookie + crumb).
+
+    targets: list of (symbol, market, live_price). Only called for the 0-3 final daily picks.
+    Returns {symbol: {"forwardPe": float|None, "forwardEps": float|None, "analysts": int|None, "source": "yahoo"}}.
+    Gracefully returns {} or omits uncovered small caps (no fabricated estimates).
+    """
+    if not targets:
+        return {}
+    browser_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    opener.addheaders = [("User-Agent", browser_ua), ("Accept", "*/*")]
+
+    crumb = ""
+    for crumb_host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            try:
+                opener.open("https://fc.yahoo.com", timeout=10).read()
+            except Exception:
+                pass
+            raw_c = opener.open(f"https://{crumb_host}/v1/test/getcrumb", timeout=10).read().decode("utf-8", "ignore").strip()
+            if raw_c and "{" not in raw_c and "<" not in raw_c:
+                crumb = raw_c
+                break
+        except Exception:
+            continue
+    if not crumb:
+        print("Warning: Yahoo Finance crumb unavailable; Forward PE will show '-'.")
+        return {}
+
+    crumb_q = urllib.parse.quote(crumb, safe="")
+    out: dict[str, dict[str, Any]] = {}
+    for sym, market, live_price in targets:
+        primary_sfx = ".TWO" if market == "TPEX" else ".TW"
+        alt_sfx = ".TW" if primary_sfx == ".TWO" else ".TWO"
+        entry: dict[str, Any] = {"forwardPe": None, "forwardEps": None, "analysts": None, "source": "yahoo"}
+        got_data = False
+        for sfx in (primary_sfx, alt_sfx):
+            if got_data:
+                break
+            y_sym = f"{sym}{sfx}"
+            for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+                url = (
+                    f"https://{host}/v10/finance/quoteSummary/{urllib.parse.quote(y_sym, safe='.')}"
+                    f"?modules=defaultKeyStatistics,summaryDetail,earningsTrend&crumb={crumb_q}"
+                )
+                try:
+                    raw = opener.open(url, timeout=12).read().decode("utf-8")
+                    data = json.loads(raw)
+                    results = (data.get("quoteSummary") or {}).get("result") or []
+                    if not results:
+                        continue
+                    res = results[0]
+                    ks = res.get("defaultKeyStatistics") or {}
+                    sd = res.get("summaryDetail") or {}
+                    fwd_eps = _safe_float((ks.get("forwardEps") or {}).get("raw"))
+                    fwd_pe_api = _safe_float((ks.get("forwardPE") or {}).get("raw")) or _safe_float((sd.get("forwardPE") or {}).get("raw"))
+                    fwd_pe = None
+                    if live_price and live_price > 0 and fwd_eps and fwd_eps > 0.01:
+                        cand = live_price / fwd_eps
+                        if 0 < cand < 250:
+                            fwd_pe = round(cand, 1)
+                    elif fwd_pe_api and 0 < fwd_pe_api < 250:
+                        fwd_pe = round(fwd_pe_api, 1)
+                    analysts = None
+                    for tr in ((res.get("earningsTrend") or {}).get("trend") or []):
+                        if tr.get("period") == "+1y":
+                            na = _safe_float(((tr.get("earningsEstimate") or {}).get("numberOfAnalysts") or {}).get("raw"))
+                            if na is not None and na > 0:
+                                analysts = int(na)
+                            break
+                    entry = {
+                        "forwardPe": fwd_pe,
+                        "forwardEps": round(fwd_eps, 2) if fwd_eps is not None else None,
+                        "analysts": analysts,
+                        "source": "yahoo",
+                    }
+                    got_data = True
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 404:
+                        break  # try alternate suffix
+                    continue
+                except Exception:
+                    continue
+        out[sym] = entry
+    return out
+
+
 def build_model_message(
     regime_info: dict[str, str],
     bench_label: str,
     sim: dict[str, Any],
     show_weekly: bool = False,
+    fwd_pe_map: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     mmdd = dt.datetime.now(TW_TZ).strftime("%m/%d")
     st = sim["stats"]
     parts = [f"🍱 午報 {mmdd}\n• {regime_info['label']}"]
 
-    # Today's buy list (stock + price range + top 1-2 strongest reasons)
+    # Today's buy list (stock + price range + top 1-2 strongest reasons + PE / Forward PE)
     picks = sim["picks"]
     if not picks:
         parts.append("🎯 今日買進\n無（觀望）")
@@ -1780,7 +1876,12 @@ def build_model_message(
             tag = " (破格)" if p["isOutlier"] else ""
             rs_top = [_clean_reason(x) for x in s[eval_key_map[p["strategy"]]]["reasons"][:2]]
             rs_txt = "·".join(rs_top) if rs_top else "多因子達標"
-            blocks.append(f"{s['symbol']} {s['name']}{tag}\n$ {_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}\n{rs_txt}")
+            pe_txt = f"{s['currentPe']:.1f}x" if s.get("currentPe") is not None else "-"
+            fwd_info = (fwd_pe_map or {}).get(s["symbol"]) or {}
+            fwd_pe = fwd_info.get("forwardPe")
+            fwd_txt = f"{fwd_pe:.1f}x" if fwd_pe is not None else "-"
+            pe_line = f"PE {pe_txt}｜前瞻 {fwd_txt}"
+            blocks.append(f"{s['symbol']} {s['name']}{tag}\n$ {_fmt_price(r['buyLow'])}~${_fmt_price(r['buyHigh'])}\n{rs_txt}\n{pe_line}")
         parts.append("🎯 今日買進\n" + "\n\n".join(blocks))
 
     # Today's sell list (stock + half/all + price range + exact trigger reason)
@@ -1998,7 +2099,14 @@ def main() -> int:
         bundles, analyzed, left_clean, rebound_all, right_all,
     )
 
-    msg = build_model_message(regime_info, bench_label, sim, show_weekly=show_weekly)
+    fwd_targets = [
+        (p["stock"]["symbol"], p["stock"].get("market", "TWSE"), float(p["stock"]["livePrice"]))
+        for p in sim["picks"]
+    ]
+    fwd_pe_map = fetch_forward_pe_map(fwd_targets)
+    if fwd_pe_map:
+        print("Forward PE:", {k: v.get("forwardPe") for k, v in fwd_pe_map.items()})
+    msg = build_model_message(regime_info, bench_label, sim, show_weekly=show_weekly, fwd_pe_map=fwd_pe_map)
 
     # Sync updated portfolio state/holdings/trades/missed/weekly report back to Google Sheets
     if not dry_run and api_url:
