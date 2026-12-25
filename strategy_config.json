@@ -1,0 +1,127 @@
+{
+  "version": "1.0.0",
+  "description": "AhWinGo 單一策略參數真相來源 (Single Source of Truth) — 同時供網頁版 ahwingo-pro.html、雲端 lunch_alert.py 與 LINE 機器人同步使用",
+  "lunchWindow": {
+    "startHour": 11,
+    "startMinute": 30,
+    "endHour": 13,
+    "endMinute": 35
+  },
+  "left": {
+    "peCheapPrMax": 25,
+    "peLowPrMax": 35,
+    "kdOversoldMax": 20,
+    "kdLowMax": 30,
+    "deepDipPct": 30.0,
+    "epsTrapYoyMax": -5.0,
+    "marginDropYoyMax": -2.0,
+    "marginDropQoqMax": -3.0,
+    "revDecelMinDrop": 8.0,
+    "revShrinkQoqMax": -5.0,
+    "instDualDumpItMax": -100,
+    "instDualDumpQfiiMax": -100,
+    "instDualDumpNetMax": -300,
+    "instNetDumpMax": -800,
+    "instItDumpMax": -400,
+    "instAccumMin": 100
+  },
+  "tiers": {
+    "S": 80,
+    "A": 65
+  },
+  "scoring": {
+    "left": {
+      "peUltraLowPr": 10,
+      "peUltraLowPts": 35,
+      "peScaleMaxPr": 40,
+      "noPePullbackMin": 25,
+      "noPePullbackPts": 15,
+      "kdOversoldPts": 18,
+      "kdScaleMax": 45,
+      "pullbackMaxPct": 40,
+      "pullbackMaxPts": 12,
+      "pullbackMinPct": 20,
+      "epsHighYoy": 20,
+      "epsHighPts": 20,
+      "epsMidYoy": 5,
+      "epsMidPts": 12,
+      "epsTrapPenalty": -25,
+      "revYoyHighMin": 20,
+      "revYoyHighPts": 10,
+      "revYoyPosPts": 6,
+      "marginsRisingPts": 5,
+      "instAccumPts": 8,
+      "marginDropPenalty": -12,
+      "revDecelPenalty": -10,
+      "instDualDumpPenalty": -15,
+      "instNetDumpPenalty": -10,
+      "instItDumpPenalty": -6
+    },
+    "rebound": {
+      "patternCap": 45,
+      "oversoldCap": 30,
+      "chipCap": 25,
+      "springPts": 30,
+      "kdDivPts": 30,
+      "supportPts": 25,
+      "kdGoldLowPts": 22,
+      "kdGoldPts": 14,
+      "reclaim5Pts": 20,
+      "tomorrowPts": 16,
+      "climaxPts": 15,
+      "dryupPts": 12,
+      "instTurnBuyPts": 16,
+      "revYoyHighPts": 12,
+      "revYoyPosPts": 9,
+      "epsGrowthPts": 7
+    },
+    "right": {
+      "breakoutCap": 40,
+      "instCap": 35,
+      "growthCap": 25,
+      "maBreakPts": 28,
+      "skyPts": 26,
+      "preSkyPts": 16,
+      "tightSeamPts": 18,
+      "onBoardPts": 15,
+      "volPts": 10,
+      "ahXinHardPts": 28,
+      "ahXinMedPts": 22,
+      "ahXinSoftPts": 14,
+      "jetPts": 18,
+      "kdPassivatePts": 12,
+      "instTurnBuyPts": 8,
+      "marginsRisingPts": 12,
+      "boPts": 12,
+      "revYoyHighPts": 12,
+      "revYoyMidPts": 9,
+      "revYoyPosPts": 6,
+      "epsGrowthPts": 8
+    }
+  },
+  "exits": {
+    "rebound": {
+      "hardStopMult": 0.94,
+      "maxHoldDays": 5,
+      "timeStopMinPnlPct": 3.0,
+      "trimProfitPct": 10.0,
+      "ma20TouchRatio": 0.99
+    },
+    "right": {
+      "initStopMult": 0.93,
+      "trailActivateMult": 1.10,
+      "trailKeepMult": 0.90,
+      "trailDrawdownPct": 10.0,
+      "trimProfitPct": 15.0,
+      "overheatBias20Pct": 20.0,
+      "overheatDropPct": -2.0
+    },
+    "left": {
+      "hardStopMult": 0.85,
+      "peExitPr": 75,
+      "peTrimPr": 55,
+      "trimProfitPct": 20.0,
+      "targetFallbackMult": 1.20
+    }
+  }
+}

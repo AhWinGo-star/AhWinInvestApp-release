@@ -23,9 +23,36 @@ from typing import Any
 TW_TZ = dt.timezone(dt.timedelta(hours=8))
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENCRYPTED_HTML_PATH = REPO_ROOT / "ahwingo-pro.html"
+STRATEGY_CONFIG_PATH = REPO_ROOT / "strategy_config.json"
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 DASHBOARD_URL = "https://ahwingo-star.github.io/AhWinInvestApp-release/ahwingo-pro.html"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AhWinGoLunchAlert/1.0"
+
+
+def _load_strategy_config() -> dict[str, Any]:
+    if STRATEGY_CONFIG_PATH.exists():
+        try:
+            return json.loads(STRATEGY_CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"Warning: failed to read {STRATEGY_CONFIG_PATH.name} ({exc})")
+    return {
+        "lunchWindow": {"startHour": 11, "startMinute": 30, "endHour": 13, "endMinute": 35},
+        "left": {
+            "peCheapPrMax": 25, "peLowPrMax": 35, "deepDipPct": 30.0, "epsTrapYoyMax": -5.0,
+            "marginDropYoyMax": -2.0, "marginDropQoqMax": -3.0, "revDecelMinDrop": 8.0,
+            "revShrinkQoqMax": -5.0, "instDualDumpItMax": -100, "instDualDumpQfiiMax": -100,
+            "instDualDumpNetMax": -300, "instNetDumpMax": -800, "instItDumpMax": -400, "instAccumMin": 100,
+        },
+        "tiers": {"S": 80, "A": 65},
+        "exits": {
+            "rebound": {"hardStopMult": 0.94, "maxHoldDays": 5, "timeStopMinPnlPct": 3.0, "trimProfitPct": 10.0, "ma20TouchRatio": 0.99},
+            "right": {"initStopMult": 0.93, "trailActivateMult": 1.10, "trailKeepMult": 0.90, "trailDrawdownPct": 10.0, "trimProfitPct": 15.0, "overheatBias20Pct": 20.0, "overheatDropPct": -2.0},
+            "left": {"hardStopMult": 0.85, "peExitPr": 75, "peTrimPr": 55, "trimProfitPct": 20.0},
+        },
+    }
+
+
+CFG = _load_strategy_config()
 
 
 def tw_today_str() -> str:
@@ -353,7 +380,12 @@ def fetch_stock_bundle(symbol: str, fallback_name: str = "") -> dict[str, Any] |
 
 
 def _tier(score: int) -> str:
-    return "S" if score >= 80 else ("A" if score >= 65 else "B")
+    tiers = CFG.get("tiers", {})
+    if score >= tiers.get("S", 80):
+        return "S"
+    if score >= tiers.get("A", 65):
+        return "A"
+    return "B"
 
 
 def _top_reasons(items: list[tuple[int, str]], limit: int = 4) -> list[str]:
@@ -444,6 +476,7 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
     matches_margins_rising = False
     gm_yoy_diff = gm_qoq_diff = None
     margin_drop = False
+    lc = CFG["left"]
     if mq:
         q_n = mq[-1]
         if len(mq) >= 2:
@@ -454,7 +487,7 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
         if len(mq) >= 5:
             gm_yoy_diff = (q_n["gm"] - mq[-5]["gm"]) * 100.0
         gm_2q_drop = len(mq) >= 3 and q_n["gm"] < mq[-2]["gm"] < mq[-3]["gm"]
-        margin_drop = (gm_yoy_diff is not None and gm_yoy_diff <= -2.0) or gm_2q_drop or (gm_qoq_diff is not None and gm_qoq_diff <= -3.0)
+        margin_drop = (gm_yoy_diff is not None and gm_yoy_diff <= lc["marginDropYoyMax"]) or gm_2q_drop or (gm_qoq_diff is not None and gm_qoq_diff <= lc["marginDropQoqMax"])
 
     rr = b["revRows"]
     rev_yoy3 = []
@@ -464,18 +497,18 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
             yv = ((rr[i]["revenue"] - rr[i - 12]["revenue"]) / rr[i - 12]["revenue"]) * 100.0
         if yv is not None and math.isfinite(yv):
             rev_yoy3.append(round(yv, 1))
-    yoy_consec_drop = len(rev_yoy3) == 3 and rev_yoy3[2] < rev_yoy3[1] < rev_yoy3[0] and (rev_yoy3[0] - rev_yoy3[2] >= 8.0)
-    rev_shrink = b["qoq"] is not None and b["qoq"] < -5.0 and b["mom"] is not None and b["mom"] < 0
+    yoy_consec_drop = len(rev_yoy3) == 3 and rev_yoy3[2] < rev_yoy3[1] < rev_yoy3[0] and (rev_yoy3[0] - rev_yoy3[2] >= lc["revDecelMinDrop"])
+    rev_shrink = b["qoq"] is not None and b["qoq"] < lc["revShrinkQoqMax"] and b["mom"] is not None and b["mom"] < 0
     rev_decel = yoy_consec_drop or rev_shrink
 
     inv = b["invRows"]
     inst20_it = sum(x["it"] for x in inv[-20:])
     inst20_qf = sum(x["qfii"] for x in inv[-20:])
     inst20_net = inst20_it + inst20_qf
-    inst_dual_dump = inst20_it <= -100 and inst20_qf <= -100 and inst20_net <= -300
-    inst_net_dump = not inst_dual_dump and inst20_net <= -800
-    inst_it_dump = not inst_dual_dump and not inst_net_dump and inst20_it <= -400
-    inst_accum = inst20_it >= 100 and inst20_qf >= 100
+    inst_dual_dump = inst20_it <= lc["instDualDumpItMax"] and inst20_qf <= lc["instDualDumpQfiiMax"] and inst20_net <= lc["instDualDumpNetMax"]
+    inst_net_dump = not inst_dual_dump and inst20_net <= lc["instNetDumpMax"]
+    inst_it_dump = not inst_dual_dump and not inst_net_dump and inst20_it <= lc["instItDumpMax"]
+    inst_accum = inst20_it >= lc["instAccumMin"] and inst20_qf >= lc["instAccumMin"]
 
     inst_turn_buy = False
     ahxin_s = ahxin_m = ahxin_h = False
@@ -501,9 +534,9 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
                     ahxin_s = True
 
     kd = b["kdToday"]
-    pe_cheap = b["pePr"] is not None and b["pePr"] <= 25
-    pe_low = b["pePr"] is not None and b["pePr"] <= 35
-    is_left = pe_cheap or (kd["matchesKdOversold"] and (pe_low or pb >= 20.0)) or (kd["matchesKdLowZone"] and pe_low) or (pb >= 30.0 and (pe_low or kd["kToday"] < 35))
+    pe_cheap = b["pePr"] is not None and b["pePr"] <= lc["peCheapPrMax"]
+    pe_low = b["pePr"] is not None and b["pePr"] <= lc["peLowPrMax"]
+    is_left = pe_cheap or (kd["matchesKdOversold"] and (pe_low or pb >= 20.0)) or (kd["matchesKdLowZone"] and pe_low) or (pb >= lc["deepDipPct"] and (pe_low or kd["kToday"] < 35))
     is_rebound = any([
         matches_spring, matches_kd_div, matches_neg_bias, matches_reclaim5, matches_climax,
         matches_dryup, matches_support, kd["matchesKdGoldLow"], matches_tomorrow,
@@ -532,7 +565,7 @@ def analyze_stock(b: dict[str, Any]) -> dict[str, Any] | None:
 
 def get_risk_flags(s: dict[str, Any]) -> list[str]:
     flags = []
-    if s["epsYoy"] is not None and s["epsYoy"] <= -5:
+    if s["epsYoy"] is not None and s["epsYoy"] <= CFG["left"]["epsTrapYoyMax"]:
         flags.append("EPS下滑")
     if s["marginDrop"]:
         flags.append("毛利承壓")
@@ -701,50 +734,55 @@ def evaluate_holding(h: dict[str, Any], b: dict[str, Any], a: dict[str, Any] | N
     high_since = max([cost, live] + [x["high"] for x in bars_since])
     dd_pct = ((high_since - live) / high_since) * 100.0 if high_since > 0 else 0.0
 
+    ex = CFG["exits"]
     level, label, note, defense = "GREEN", "續抱", "", 0.0
     if strat == "rebound":
-        hard = custom_stop or round(cost * 0.94, 2)
+        er = ex["rebound"]
+        hard = custom_stop or round(cost * er["hardStopMult"], 2)
         defense = max(hard, round(ma5, 2)) if trimmed else hard
         if live < hard:
             level, label, note = "RED", "停損", f"破停損 ${hard}"
         elif trimmed and live < ma5:
             level, label, note = "RED", "破5MA全清", f"破5MA ${ma5:.1f}"
-        elif hold_days >= 5 and pnl_pct < 3.0:
+        elif hold_days >= er["maxHoldDays"] and pnl_pct < er["timeStopMinPnlPct"]:
             level, label, note = "RED", "時間停損", f"滿{hold_days}日未發動"
-        elif not trimmed and (live >= ma20 * 0.99 or pnl_pct >= 10.0):
-            level, label, note = "YELLOW", "減碼一半", f"達20MA/${ma20:.1f}或+10%"
+        elif not trimmed and (live >= ma20 * er["ma20TouchRatio"] or pnl_pct >= er["trimProfitPct"]):
+            level, label, note = "YELLOW", "減碼一半", f"達20MA/${ma20:.1f}或+{er['trimProfitPct']:.0f}%"
         else:
             note = f"守 ${defense:.1f}（第{hold_days}日）"
     elif strat == "right":
-        init_stop = custom_stop or round(cost * 0.93, 2)
-        trail10 = round(high_since * 0.90, 2)
-        defense = max(init_stop, round(ma10, 2), trail10) if (trimmed or pnl_pct >= 10.0) else max(init_stop, round(ma10, 2))
+        er = ex["right"]
+        init_stop = custom_stop or round(cost * er["initStopMult"], 2)
+        trail10 = round(high_since * er["trailKeepMult"], 2)
+        defense = max(init_stop, round(ma10, 2), trail10) if (trimmed or pnl_pct >= er["trailDrawdownPct"]) else max(init_stop, round(ma10, 2))
         if live < init_stop:
             level, label, note = "RED", "停損", f"破硬停損 ${init_stop}"
         elif live < ma10:
             level, label, note = "RED", "破10MA", f"破10MA ${ma10:.1f}"
-        elif high_since >= cost * 1.10 and dd_pct >= 10.0:
+        elif high_since >= cost * er["trailActivateMult"] and dd_pct >= er["trailDrawdownPct"]:
             level, label, note = "RED", "移動停利", f"自高點${high_since:.1f}回檔-{dd_pct:.1f}%"
-        elif not trimmed and pnl_pct >= 15.0:
+        elif not trimmed and pnl_pct >= er["trimProfitPct"]:
             level, label, note = "YELLOW", "減碼1/3", f"獲利+{pnl_pct:.1f}%鎖利"
-        elif a and a["distMa20Pct"] >= 20.0 and a["changePct"] <= -2.0:
+        elif a and a["distMa20Pct"] >= er["overheatBias20Pct"] and a["changePct"] <= er["overheatDropPct"]:
             level, label, note = "YELLOW", "過熱減碼", f"正乖離+{a['distMa20Pct']:.1f}%轉弱"
         else:
             note = f"守 ${defense:.1f}，趨勢完好別亂賣"
     else:
-        hard = custom_stop or round(cost * 0.85, 2)
+        el = ex["left"]
+        hard = custom_stop or round(cost * el["hardStopMult"], 2)
         defense = hard
-        fund_break = bool(a and ((a["epsYoy"] is not None and a["epsYoy"] <= -5) or (a["marginDrop"] and a["instDualDump"])))
+        eps_trap = a is not None and a["epsYoy"] is not None and a["epsYoy"] <= CFG["left"]["epsTrapYoyMax"]
+        fund_break = bool(a and (eps_trap or (a["marginDrop"] and a["instDualDump"])))
         if live < hard:
             level, label, note = "RED", "停損", f"破左側停損 ${hard}"
         elif fund_break:
             level, label, note = "RED", "基本面破功", "EPS轉衰或毛利跌+土洋同賣"
-        elif b["pePr"] is not None and b["pePr"] >= 75:
+        elif b["pePr"] is not None and b["pePr"] >= el["peExitPr"]:
             level, label, note = "RED", "PE昂貴全清", f"PE PR{b['pePr']}%"
         elif trimmed and live < ma20:
             level, label, note = "RED", "破20MA全清", f"破20MA ${ma20:.1f}"
-        elif not trimmed and ((b["pePr"] is not None and b["pePr"] >= 55) or pnl_pct >= 20.0):
-            level, label, note = "YELLOW", "減碼一半", f"PE PR{b['pePr']}%" if (b["pePr"] is not None and b["pePr"] >= 55) else f"獲利+{pnl_pct:.1f}%"
+        elif not trimmed and ((b["pePr"] is not None and b["pePr"] >= el["peTrimPr"]) or pnl_pct >= el["trimProfitPct"]):
+            level, label, note = "YELLOW", "減碼一半", f"PE PR{b['pePr']}%" if (b["pePr"] is not None and b["pePr"] >= el["peTrimPr"]) else f"獲利+{pnl_pct:.1f}%"
         else:
             pe_txt = f"PR{b['pePr']}%" if b["pePr"] is not None else "-"
             note = f"基本面OK（PE {pe_txt}），守${defense:.1f}"
@@ -851,11 +889,14 @@ def main() -> int:
     use_sample_multi = "--sample-multi" in sys.argv
     force_send = os.environ.get("FORCE_SEND", "0") == "1"
 
-    # Safety guard: never send automatic lunch alerts outside 11:30-13:35 Asia/Taipei
+    # Safety guard: never send automatic lunch alerts outside configured Asia/Taipei window
+    lw = CFG.get("lunchWindow", {})
+    win_start = lw.get("startHour", 11) * 60 + lw.get("startMinute", 30)
+    win_end = lw.get("endHour", 13) * 60 + lw.get("endMinute", 35)
     now_tw = dt.datetime.now(TW_TZ)
     mins_tw = now_tw.hour * 60 + now_tw.minute
-    if not (11 * 60 + 30 <= mins_tw <= 13 * 60 + 35) and not force_send and not dry_run:
-        print(f"Outside lunch window (11:30-13:35 Asia/Taipei, now={now_tw.strftime('%H:%M')}); skipping automatic push.")
+    if not (win_start <= mins_tw <= win_end) and not force_send and not dry_run:
+        print(f"Outside lunch window ({lw.get('startHour',11):02d}:{lw.get('startMinute',30):02d}-{lw.get('endHour',13):02d}:{lw.get('endMinute',35):02d} Asia/Taipei, now={now_tw.strftime('%H:%M')}); skipping automatic push.")
         return 0
 
     is_open, latest_date = check_taiwan_market_open()
