@@ -87,9 +87,9 @@ def check_taiwan_market_open() -> tuple[bool, str]:
     return latest_date == tw_today_str(), latest_date
 
 
-def decrypt_watchlist_in_memory(password: str) -> tuple[dict[str, str], list[dict[str, Any]]]:
+def decrypt_watchlist_in_memory(password: str) -> tuple[dict[str, str], dict[str, str], list[dict[str, Any]]]:
     if not ENCRYPTED_HTML_PATH.exists():
-        return {}, []
+        return {}, {}, []
     html = ENCRYPTED_HTML_PATH.read_text(encoding="utf-8")
     salt_m = re.search(r'const SALT = "([^"]+)"', html)
     ct_m = re.search(r'const CIPHERTEXT_B64 = "([^"]+)"', html)
@@ -113,10 +113,35 @@ def decrypt_watchlist_in_memory(password: str) -> tuple[dict[str, str], list[dic
     js = payload.get("js", "")
 
     nm_m = re.search(r"const STOCK_NAME_MAP = (\{.*?\});", js, re.S)
+    mm_m = re.search(r"const STOCK_MARKET_MAP = (\{.*?\});", js, re.S)
     gr_m = re.search(r"const PRESET_GROUPS_12 = (\[.*?\]);", js, re.S)
     name_map = json.loads(nm_m.group(1)) if nm_m else {}
+    market_map = json.loads(mm_m.group(1)) if mm_m else {}
     groups = json.loads(gr_m.group(1)) if gr_m else []
-    return name_map, groups
+    return name_map, market_map, groups
+
+
+def fetch_index_change(cnyes_symbol: str) -> float | None:
+    now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    from_ts = now_ts - 86400 * 14
+    url = (
+        f"https://ws.api.cnyes.com/ws/api/v1/charting/history"
+        f"?resolution=D&symbol={cnyes_symbol}&from={now_ts}&to={from_ts}&quote=1"
+    )
+    res = http_get_json(url)
+    if not res or res.get("statusCode") != 200:
+        return None
+    raw = res.get("data") or {}
+    q = raw.get("quote") or {}
+    c_arr = raw.get("c") or []
+    price = _safe_float(q.get("6")) or (_safe_float(c_arr[-1]) if c_arr else None)
+    prev = _safe_float(q.get("21")) or (_safe_float(c_arr[-2]) if len(c_arr) >= 2 else None)
+    q_chg = _safe_float(q.get("56"))
+    if q_chg is not None:
+        return round(q_chg, 2)
+    if price and prev and prev > 0:
+        return round(((price - prev) / prev) * 100.0, 2)
+    return None
 
 
 def compute_kd(highs: list[float], lows: list[float], closes: list[float]) -> dict[str, Any]:
@@ -395,7 +420,7 @@ def _top_reasons(items: list[tuple[int, str]], limit: int = 4) -> list[str]:
     return [x[1] for x in sel]
 
 
-def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0) -> dict[str, Any] | None:
+def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0, market: str = "TWSE") -> dict[str, Any] | None:
     bars = b["bars"]
     n = len(bars)
     if n < 61:
@@ -439,6 +464,7 @@ def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0) -> dict[str, Any] |
     trend_up = (ma20 >= ma20_y) or (ma60 >= ma60_y)
     matches_stabilize = (c_t >= ma5) or (c_t >= o_t and k_today >= k_yest)
     rs_diff = round(b["changePct"] - (bench_chg if math.isfinite(bench_chg) else 0.0), 2)
+    bench_label = "櫃買" if market == "TPEX" else "加權"
     pb = b["pullback3m"]
 
     matches_support = (
@@ -557,6 +583,7 @@ def analyze_stock(b: dict[str, Any], bench_chg: float = 0.0) -> dict[str, Any] |
         "kToday": kd["kToday"], "kdInfo": kd, "pullback3m": pb, "distMa20Pct": dist_ma20, "volRatio": vol_ratio,
         "volAvg5": vol_avg5, "closeToday": c_t, "ma5": ma5, "ma20": ma20,
         "roomToMa20Pct": room_to_ma20, "trendUp": trend_up, "rsDiff": rs_diff,
+        "market": market, "benchLabel": bench_label,
         "matchesUpperShadowReject": matches_upper_shadow_reject, "matchesStabilize": matches_stabilize,
         "yoy": b["yoy"], "matchesMarginsRising": matches_margins_rising,
         "marginDrop": margin_drop, "revDecel": rev_decel,
@@ -700,8 +727,9 @@ def score_rebound(s: dict[str, Any]) -> dict[str, Any]:
         adj += C["upperShadowPenalty"]; items.append((C["upperShadowPenalty"], "上影倒貨"))
     if s["instDualDump"]:
         adj += C["instDualDumpPenalty"]; items.append((C["instDualDumpPenalty"], "土洋同賣"))
+    b_lbl = s.get("benchLabel", "大盤")
     if s["rsDiff"] >= C["rsHighMin"]:
-        adj += C["rsHighPts"]; items.append((C["rsHighPts"], "RS強於0050"))
+        adj += C["rsHighPts"]; items.append((C["rsHighPts"], f"RS強於{b_lbl}"))
     elif s["rsDiff"] >= C["rsMidMin"]:
         adj += C["rsMidPts"]; items.append((C["rsMidPts"], "RS抗跌"))
     elif s["rsDiff"] <= C["rsLagMax"]:
@@ -748,10 +776,11 @@ def score_right(s: dict[str, Any]) -> dict[str, Any]:
     adj = 0
     if s["trendUp"] is False:
         adj += C["counterTrendPenalty"]; items.append((C["counterTrendPenalty"], "逆勢反彈"))
+    b_lbl = s.get("benchLabel", "大盤")
     if s["rsDiff"] >= C["rsHighMin"]:
-        adj += C["rsHighPts"]; items.append((C["rsHighPts"], "RS強於0050"))
+        adj += C["rsHighPts"]; items.append((C["rsHighPts"], f"RS強於{b_lbl}"))
     elif s["rsDiff"] >= C["rsMidMin"]:
-        adj += C["rsMidPts"]; items.append((C["rsMidPts"], "RS勝大盤"))
+        adj += C["rsMidPts"]; items.append((C["rsMidPts"], f"RS勝{b_lbl}"))
     elif s["rsDiff"] <= C["rsLagMax"]:
         adj += C["rsLagPenalty"]; items.append((C["rsLagPenalty"], "RS落後"))
 
@@ -1014,18 +1043,32 @@ def main() -> int:
 
     # Watchlist decrypt (strictly in memory)
     name_map: dict[str, str] = {}
+    market_map: dict[str, str] = {}
     groups: list[dict[str, Any]] = []
     pass_env = os.environ.get("AHWINGO_PASS", "").strip()
     if pass_env:
         try:
-            name_map, groups = decrypt_watchlist_in_memory(pass_env)
-            print(f"Decrypted watchlist in memory: {len(name_map)} symbols, {len(groups)} groups.")
+            name_map, market_map, groups = decrypt_watchlist_in_memory(pass_env)
+            print(f"Decrypted watchlist in memory: {len(name_map)} symbols, {len(groups)} groups, {len(market_map)} market tags.")
         except Exception as exc:
             print(f"Warning: failed to decrypt watchlist ({exc})")
 
-    # Fetch market bundles ONCE for benchmark + all users + watchlist
-    bench_sym = CFG.get("benchmarkSymbol", "0050")
-    target_syms = sorted(set([bench_sym] + list(name_map.keys()) + [str(h["symbol"]).upper() for h in holdings]))
+    # Fetch BOTH official benchmark indices ONCE: 加權 (TWSE) & 櫃買 (TPEx)
+    b_syms = CFG.get("benchmarkSymbols") or {"TWSE": "TWS:TSE01:INDEX", "TPEX": "TWS:OTC01:INDEX"}
+    twse_chg_opt = fetch_index_change(b_syms["TWSE"])
+    tpex_chg_opt = fetch_index_change(b_syms["TPEX"])
+    twse_chg = twse_chg_opt if twse_chg_opt is not None else 0.0
+    tpex_chg = tpex_chg_opt if tpex_chg_opt is not None else 0.0
+    bench_parts = []
+    if twse_chg_opt is not None:
+        bench_parts.append(f"加權{twse_chg:+.1f}%")
+    if tpex_chg_opt is not None:
+        bench_parts.append(f"櫃買{tpex_chg:+.1f}%")
+    bench_label = " ".join(bench_parts)
+    print(f"Benchmarks: {bench_label or 'unavailable'}")
+
+    # Fetch market bundles ONCE for all users + watchlist
+    target_syms = sorted(set(list(name_map.keys()) + [str(h["symbol"]).upper() for h in holdings]))
     bundles: dict[str, dict[str, Any]] = {}
     if target_syms:
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
@@ -1040,9 +1083,6 @@ def main() -> int:
                     pass
     print(f"Fetched {len(bundles)} / {len(target_syms)} stock bundles.")
 
-    bench_chg = bundles[bench_sym]["changePct"] if bench_sym in bundles else 0.0
-    bench_label = f"{bench_sym} {bench_chg:+.1f}%" if bench_sym in bundles else ""
-
     # Sector jet detection
     jet_syms: set[str] = set()
     for g in groups:
@@ -1053,11 +1093,13 @@ def main() -> int:
 
     jet_min_chg = CFG.get("scoring", {}).get("right", {}).get("jetMinStockChg", 2.0)
 
-    # Analyze all ONCE
+    # Analyze all ONCE (TWSE vs 加權, TPEx vs 櫃買)
     analyzed: dict[str, dict[str, Any]] = {}
     left_clean, rebound_all, right_all = [], [], []
     for sym, b in bundles.items():
-        a = analyze_stock(b, bench_chg)
+        mkt = "TPEX" if market_map.get(sym) == "TPEX" else "TWSE"
+        b_chg = tpex_chg if mkt == "TPEX" else twse_chg
+        a = analyze_stock(b, b_chg, mkt)
         if not a:
             continue
         if sym in jet_syms and a["changePct"] >= jet_min_chg and a["closeToday"] >= a["ma5"]:
